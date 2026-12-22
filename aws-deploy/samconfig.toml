@@ -1,0 +1,16 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "veedo-gen"
+resolve_s3 = true
+resolve_image_repos = true
+s3_prefix = "veedo-gen"
+region = "ap-south-1"
+profile = "AdministratorAccess-029765331227"
+confirm_changeset = false
+capabilities = "CAPABILITY_IAM"
+disable_rollback = false
+parameter_overrides = "SettingsSecretName=\"vid-gen-backend-secret\""
+
+[default.global.parameters]
+region = "ap-south-1"

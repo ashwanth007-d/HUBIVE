@@ -1,0 +1,10 @@
+{
+  "name": "vid-edit",
+  "version": "1.0.0",
+  "scripts": {
+    "run": "./run",
+    "money": "./run money",
+    "creepy": "./run creepy",
+    "health": "./run health"
+  }
+}

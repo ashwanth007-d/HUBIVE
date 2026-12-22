@@ -1,0 +1,31 @@
+# Version control
+.git
+.gitignore
+
+# Python virtual environment and caches
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.vevn/
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# Local data and output assets
+output/
+exports/
+*.mp4
+*.wav
+*.mp3
+*.zip
+
+# Frontend web app files (not needed for Lambda backend)
+frontend/
+node_modules/
+
+# Local configuration
+.env
+samconfig.toml
+.aws-sam/

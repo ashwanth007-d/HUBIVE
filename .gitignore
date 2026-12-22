@@ -1,0 +1,45 @@
+# Environment Variables
+.env
+
+
+# Dependencies
+node_modules/
+frontend/node_modules/
+
+# Python Cache
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+
+# Content Generation Assets
+output/
+*.mp4
+*.wav
+*.mp3
+*.jpg
+*.png
+*.zip
+
+# Allow premium audio samples to be committed to the repo
+!audio_sample/
+!audio_sample/*.mp3
+
+# Allow frontend branding assets to be committed to the repo
+!frontend/public/*.png
+!frontend/public/*.jpg
+
+# System Files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Vite Build
+frontend/dist/
+frontend/dist-ssr/
+*.local

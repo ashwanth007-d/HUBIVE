@@ -1,0 +1,61 @@
+[
+  {
+    "niche": "money",
+    "label": "Money & Wealth",
+    "emoji": "💰",
+    "theme": "amber",
+    "segments": 7,
+    "hook_visual_queries": [
+      "girl kissing camera",
+      "hot girl holding money luxury",
+      "successful man walking suit cinematic"
+    ],
+    "hashtags": [
+      "#money", "#makemoney", "#moneymaker", "#cashflow", "#financialfreedom",
+      "#wealthbuilding", "#passive_income", "#moneytips", "#investment",
+      "#entrepreneurship", "#sidehustle", "#wealth", "#richlifestyle",
+      "#moneyglow", "#viral"
+    ],
+    "script_prompt": null,
+    "is_builtin": true
+  },
+  {
+    "niche": "healthy_foods",
+    "label": "Healthy Foods",
+    "emoji": "🥗",
+    "theme": "emerald",
+    "segments": 7,
+    "hook_visual_queries": [
+      "delicious healthy food juicy",
+      "gym girl working out fitness",
+      "gym boy training hard"
+    ],
+    "hashtags": [
+      "#healthyeating", "#nutrition", "#fitnessfood", "#healthy", "#wellness",
+      "#fitfood", "#cleaneating", "#healthylifestyle", "#mealprep",
+      "#nutritiontips", "#fitnessmotivation", "#gym", "#healthyliving",
+      "#foodie", "#viral"
+    ],
+    "script_prompt": null,
+    "is_builtin": true
+  },
+  {
+    "niche": "creepy_story_telling",
+    "label": "Creepy Stories",
+    "emoji": "👻",
+    "theme": "violet",
+    "segments": 6,
+    "hook_visual_queries": [
+      "creepy ghost figure night",
+      "scary abandoned well",
+      "dark forest shadow entity"
+    ],
+    "hashtags": [
+      "#horror", "#creepy", "#scary", "#horrorstory", "#scarytok",
+      "#creepystory", "#mysterystory", "#thriller", "#suspense",
+      "#ghoststory", "#paranormal", "#darktales", "#spooky", "#haunted", "#viral"
+    ],
+    "script_prompt": null,
+    "is_builtin": true
+  }
+]
