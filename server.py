@@ -50,14 +50,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse, JSONResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
+_ROOT_ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+load_dotenv(_ROOT_ENV_PATH)
 from concurrent.futures import ProcessPoolExecutor
 from engines import ShortsProductionEngine, supabase, MoneyEngine, CreepyEngine, HealthEngine, call_groq
 
-load_dotenv()
-AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
-S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME", "veedo-gen-bucket")
+AWS_REGION = os.getenv("AWS_REGION", "ap-south-1").strip()
+S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME", "hubive-video-storage-2026").strip()
 
 from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 def get_s3_client():
     return boto3.client(
@@ -71,9 +73,9 @@ def get_s3_client():
 def _s3_key_from_presigned_url(url: str, bucket: str) -> str | None:
     """Extract the S3 object key from a presigned URL (path-style or virtual-hosted)."""
     try:
-        from urllib.parse import urlparse
+        from urllib.parse import unquote, urlparse
         parsed = urlparse(url)
-        path = parsed.path.lstrip('/')
+        path = unquote(parsed.path.lstrip('/'))
         # Path-style: s3.*.amazonaws.com/{bucket}/{key}
         if path.startswith(bucket + '/'):
             return path[len(bucket) + 1:] or None
@@ -131,6 +133,21 @@ async def ip_ban_middleware(request: Request, call_next):
 _admin_raw = os.getenv("ADMIN_EMAILS") or os.getenv("ADMIN_EMAIL") or ""
 ADMIN_EMAILS = {e.strip().lower() for e in _admin_raw.split(",") if e.strip()}
 FRONTEND_URL = os.getenv("FRONTEND_URL", "").rstrip("/")
+
+_cors_origins = ["http://localhost:5173"]
+if FRONTEND_URL:
+    for _origin in FRONTEND_URL.split(","):
+        _cleaned = _origin.strip().rstrip("/")
+        if _cleaned and _cleaned != "*" and _cleaned not in _cors_origins:
+            _cors_origins.append(_cleaned)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "").strip()
 RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
@@ -150,10 +167,6 @@ if RAZORPAY_KEY_ID:
     print(f"Razorpay key loaded: mode={_razorpay_mode}, key={_key_hint}")
 else:
     print("Razorpay key not set: mode=missing")
-
-# In-memory OTP store fallback when Redis is unavailable
-_otp_store: dict[str, dict] = {}
-
 
 # In-memory IP ban store fallback when Redis is unavailable
 # { ip: { reason, banned_by, banned_at } }
@@ -410,7 +423,7 @@ async def get_current_user(request: Request, authorization: str = Header(default
 def _is_admin(user) -> bool:
     if (getattr(user, "email", "") or "").lower() in ADMIN_EMAILS:
         return True
-    return bool((getattr(user, "user_metadata", None) or {}).get("is_admin"))
+    return bool((getattr(user, "app_metadata", None) or {}).get("is_admin"))
 
 
 async def get_admin_user(current_user=Depends(get_current_user)):
@@ -493,21 +506,6 @@ async def get_templates(niche: str):
     return {"templates": []}
 
 
-class SignUpRequest(BaseModel):
-    email: str
-    password: str
-
-
-class SendOTPRequest(BaseModel):
-    email: str
-    password: str
-
-
-class VerifyOTPRequest(BaseModel):
-    email: str
-    otp: str
-
-
 class BillingCheckoutRequest(BaseModel):
     plan_id: str
 
@@ -562,7 +560,7 @@ def _resolve_frontend_url(request: Request):
 def _billing_metadata(user_obj):
     return _billing_summary(
         getattr(user_obj, "email", None),
-        getattr(user_obj, "user_metadata", None) or {},
+        getattr(user_obj, "app_metadata", None) or {},
     )
 
 
@@ -590,14 +588,14 @@ def _billing_summary(email: str | None, metadata: dict[str, Any]):
 
 def _update_user_billing(user_id: str, current_metadata: dict[str, Any], updates: dict[str, Any]):
     merged_metadata = {**(current_metadata or {}), **updates}
-    supabase.auth.admin.update_user_by_id(user_id, {"user_metadata": merged_metadata})
+    supabase.auth.admin.update_user_by_id(user_id, {"app_metadata": merged_metadata})
     return merged_metadata
 
 
 def _refund_free_trial_credit(user_id: str):
     try:
         user_resp = supabase.auth.admin.get_user_by_id(user_id)
-        metadata = getattr(user_resp.user, "user_metadata", {}) or {}
+        metadata = getattr(user_resp.user, "app_metadata", {}) or {}
         trial_used = int(metadata.get("free_trial_videos_used", 0))
         if trial_used > 0:
             _update_user_billing(user_id, metadata, {"free_trial_videos_used": trial_used - 1})
@@ -905,68 +903,6 @@ def _youtube_upload_video(access_token: str, source_url: str, metadata: dict) ->
                 pass
 
 
-OTP_TTL = 600  # 10 minutes
-
-
-def _otp_key(email: str) -> str:
-    return f"otp:{email.lower().strip()}"
-
-
-def _store_otp(email: str, otp: str, password: str):
-    key = _otp_key(email)
-    payload = json.dumps({"otp": otp, "password": password, "expires_at": time.time() + OTP_TTL})
-    if redis_client:
-        redis_client.setex(key, OTP_TTL, payload)
-    else:
-        _otp_store[key] = {"otp": otp, "password": password, "expires_at": time.time() + OTP_TTL}
-
-
-def _pop_otp(email: str) -> dict | None:
-    key = _otp_key(email)
-    if redis_client:
-        raw = redis_client.get(key)
-        if raw:
-            redis_client.delete(key)
-            return json.loads(raw)
-        return None
-    entry = _otp_store.pop(key, None)
-    if entry and entry["expires_at"] > time.time():
-        return entry
-    return None
-
-
-async def _send_otp_email(email: str, otp: str):
-    if not RESEND_API_KEY:
-        print(f"[OTP] RESEND_API_KEY not set — OTP for {email}: {otp}")
-        return
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            "https://api.resend.com/emails",
-            headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json"},
-            json={
-                "from": f"Veedo Gen <{RESEND_FROM_EMAIL}>",
-                "to": [email],
-                "subject": "Your Veedo Gen verification code",
-                "html": f"""
-                <div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:32px">
-                  <h2 style="font-size:24px;font-weight:700;margin-bottom:8px">Veedo Gen</h2>
-                  <p style="color:#6f665d;font-size:14px;margin-bottom:24px">Your one-time verification code:</p>
-                  <div style="background:#f6f1e8;border:1px solid #e3d7c8;border-radius:16px;padding:24px;text-align:center;letter-spacing:0.3em;font-size:36px;font-weight:700;color:#111">{otp}</div>
-                  <p style="color:#9b8f82;font-size:12px;margin-top:20px">Expires in 10 minutes. Do not share this code.</p>
-                </div>""",
-            },
-            timeout=10,
-        )
-    if response.status_code >= 400:
-        try:
-            detail = response.json().get("message") or response.text
-        except Exception:
-            detail = response.text
-        print(f"[OTP] Resend API error {response.status_code} for {email}: {detail}")
-        raise HTTPException(status_code=502, detail=f"Failed to send verification email: {detail}")
-    print(f"[OTP] Email sent to {email} via Resend (status {response.status_code})")
-
-
 def _fetch_job_for_user(job_id: str, current_user) -> dict:
     try:
         res = supabase.table("jobs").select("*").eq("id", job_id).execute()
@@ -1023,57 +959,9 @@ def _update_job_youtube(job_id: str, updates: dict) -> None:
         raise HTTPException(status_code=500, detail="Failed to persist YouTube status")
 
 
-@app.post("/api/auth/send-otp")
-async def send_otp(request: SendOTPRequest):
-    otp = str(random.randint(100000, 999999))
-    _store_otp(request.email, otp, request.password)
-    await _send_otp_email(request.email, otp)
-    return {"message": "OTP sent"}
-
-
-@app.post("/api/auth/verify-otp")
-async def verify_otp(request: VerifyOTPRequest):
-    entry = _pop_otp(request.email)
-    if not entry:
-        raise HTTPException(status_code=400, detail="OTP expired or not found. Please request a new one.")
-    if entry["otp"] != request.otp.strip():
-        raise HTTPException(status_code=400, detail="Invalid OTP.")
-    # OTP valid — create the account
-    signup_req = SignUpRequest(email=request.email, password=entry["password"])
-    return await signup(signup_req)
-
-
-@app.post("/api/auth/signup")
-async def signup(request: SignUpRequest):
-    try:
-        supabase.auth.admin.create_user({
-            "email": request.email,
-            "password": request.password,
-            "email_confirm": True,
-        })
-        return {"message": "Account created. You can now log in."}
-    except Exception as create_err:
-        err_msg = str(create_err).lower()
-        if "already been registered" in err_msg or "already registered" in err_msg:
-            try:
-                users = supabase.auth.admin.list_users()
-                user = next((u for u in users if u.email == request.email), None)
-                if user:
-                    supabase.auth.admin.delete_user(str(user.id))
-                    supabase.auth.admin.create_user({
-                        "email": request.email,
-                        "password": request.password,
-                        "email_confirm": True,
-                    })
-                    return {"message": "Account created. You can now log in."}
-            except Exception as confirm_err:
-                raise HTTPException(status_code=400, detail=str(confirm_err))
-        raise HTTPException(status_code=400, detail=str(create_err))
-
-
 @app.get("/api/free-trial/status")
 async def get_free_trial_status(current_user=Depends(get_current_user)):
-    metadata = getattr(current_user, "user_metadata", None) or {}
+    metadata = getattr(current_user, "app_metadata", None) or {}
     trial_used = int(metadata.get("free_trial_videos_used") or 0)
     has_active_plan = _check_plan_active(metadata)
     return {
@@ -1104,7 +992,7 @@ async def get_billing_plans(request: Request, current_user=Depends(get_current_u
             "configured": _razorpay_is_configured(),
         })
 
-    metadata = getattr(current_user, "user_metadata", None) or {}
+    metadata = getattr(current_user, "app_metadata", None) or {}
     trial_used = int(metadata.get("free_trial_videos_used") or 0)
     ever_purchased = bool(metadata.get("billing_plan") and metadata["billing_plan"] != "free")
     trial_status = {
@@ -1319,7 +1207,7 @@ async def confirm_billing_checkout(
     if paid_at:
         paid_at = datetime.fromtimestamp(paid_at, tz=timezone.utc).isoformat()
 
-    current_metadata = getattr(current_user, "user_metadata", None) or {}
+    current_metadata = getattr(current_user, "app_metadata", None) or {}
     updated_metadata = _update_user_billing(
         str(current_user.id),
         current_metadata,
@@ -1369,7 +1257,7 @@ async def generate_batch(request: Request, body: GenerateRequest, current_user=D
         if current_user:
             user_id = str(current_user.id)
             if not _is_admin(current_user):
-                metadata = getattr(current_user, "user_metadata", None) or {}
+                metadata = getattr(current_user, "app_metadata", None) or {}
                 if not _check_plan_active(metadata):
                     # Check free trial eligibility — only for users who have never purchased
                     ever_purchased = bool(metadata.get("billing_plan") and metadata["billing_plan"] != "free")
@@ -1486,6 +1374,7 @@ async def generate_batch(request: Request, body: GenerateRequest, current_user=D
         job_payload = {
             "niche": body.niche,
             "job_id": job_id,
+            "user_id": user_id,
             "template": getattr(body, 'template', None),
             # "custom_niche_name": getattr(body, 'custom_niche_name', None),
             "user_key": user_key,
@@ -1624,8 +1513,47 @@ async def cancel_job(job_id: str, request: Request, current_user=Depends(get_cur
 _status_cache = {}
 _queue_metrics_cache = {"time": 0, "q_len": 0, "avg_proc": 60.0}
 
+def _authorize_job_status_access(job_id: str, current_user) -> dict:
+    try:
+        res = (
+            supabase.table("jobs")
+            .select("id, user_id, status, progress, zip_url, error, title, description")
+            .eq("id", job_id)
+            .execute()
+        )
+    except Exception:
+        # Fail closed on DB errors — never fall back to Redis or in-memory cache.
+        raise HTTPException(status_code=503, detail="Unable to verify job access")
+
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job = res.data[0]
+    job_user_id = str(job.get("user_id") or "")
+    if job_user_id != str(current_user.id) and not _is_admin(current_user):
+        # Consistent 404 avoids revealing whether another user's job exists.
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
+
+
+def _safe_status_url(job_id: str, raw_url: str | None) -> str:
+    return f"/api/video/{job_id}" if str(raw_url or "").strip() else ""
+
+
+def _safe_status_error(raw_error: str | None) -> str:
+    msg = str(raw_error or "").strip()
+    if not msg:
+        return ""
+    if "Traceback (most recent call last)" in msg or "\n" in msg or len(msg) > 240:
+        return "Video generation failed. Please try again."
+    return msg
+
+
 @app.get("/api/status/job/{job_id}")
-async def get_job_status(job_id: str):
+async def get_job_status(job_id: str, current_user=Depends(get_current_user)):
+    # Always verify ownership against Supabase before reading in-memory cache or Redis.
+    db_job = _authorize_job_status_access(job_id, current_user)
+
     now = time.time()
     cached = _status_cache.get(job_id)
     if cached and (now - cached[0]) < 2.0:
@@ -1636,25 +1564,20 @@ async def get_job_status(job_id: str):
             return {"status": "error", "progress": 0, "error": "Redis is not configured."}
         job_state = redis_client.hgetall(f"job:{job_id}")
         if not job_state:
-            res = supabase.table("jobs").select("*").eq("id", job_id).execute()
-            if res.data:
-                job = res.data[0]
-                status = job["status"]
-                if status == "done": status = "ready"
-                error_msg = job.get("error") or ""
-                if status == "failed" and "Cancelled" in error_msg:
-                    status = "cancelled"
-                result = {
-                    "status": status,
-                    "progress": job.get("progress", 0),
-                    "url": job.get("zip_url"),
-                    "title": job.get("title", ""),
-                    "description": job.get("description", ""),
-                    "error": job.get("error") or "",
-                }
-                _status_cache[job_id] = (now, result)
-                return result
-            result = {"status": "error", "error": "Job not found", "progress": 0}
+            status = db_job["status"]
+            if status == "done":
+                status = "ready"
+            error_msg = str(db_job.get("error") or "")
+            if status == "failed" and "Cancelled" in error_msg:
+                status = "cancelled"
+            result = {
+                "status": status,
+                "progress": db_job.get("progress", 0),
+                "url": _safe_status_url(job_id, db_job.get("zip_url")),
+                "title": db_job.get("title", ""),
+                "description": db_job.get("description", ""),
+                "error": _safe_status_error(error_msg),
+            }
             _status_cache[job_id] = (now, result)
             return result
 
@@ -1662,49 +1585,46 @@ async def get_job_status(job_id: str):
         url_val = job_state.get("url", "")
 
         # Older worker runs marked Redis jobs as ready without persisting the final URL there.
-        # If that happens, repair the cached state from Supabase before returning to the client.
+        # If that happens, repair the cached state from the already-authorized DB record.
         if status_val == "ready" and not url_val:
-            try:
-                res = supabase.table("jobs").select("status, progress, zip_url, error, title, description").eq("id", job_id).execute()
-                if res.data:
-                    job = res.data[0]
-                    repaired_url = job.get("zip_url") or ""
-                    repaired_status = "ready" if job.get("status") == "done" else (job.get("status") or status_val)
-                    repaired_progress = int(job.get("progress") or job_state.get("progress", 0) or 0)
-                    repaired_error = job.get("error") or job_state.get("error", "")
-                    if repaired_url:
-                        redis_client.hset(
-                            f"job:{job_id}",
-                            mapping={
-                                "status": repaired_status,
-                                "progress": repaired_progress,
-                                "url": repaired_url,
-                                "error": repaired_error,
-                                "title": job.get("title", ""),
-                                "description": job.get("description", ""),
-                            },
-                        )
-                        job_state.update(
-                            {
-                                "status": repaired_status,
-                                "progress": str(repaired_progress),
-                                "url": repaired_url,
-                                "error": repaired_error,
-                                "title": job.get("title", ""),
-                                "description": job.get("description", ""),
-                            }
-                        )
-                        status_val = repaired_status
-                        url_val = repaired_url
-            except Exception:
-                pass
+            repaired_url = db_job.get("zip_url") or ""
+            repaired_status = "ready" if db_job.get("status") == "done" else (db_job.get("status") or status_val)
+            repaired_progress = int(db_job.get("progress") or job_state.get("progress", 0) or 0)
+            repaired_error = _safe_status_error(db_job.get("error") or job_state.get("error", ""))
+            if repaired_url:
+                try:
+                    redis_client.hset(
+                        f"job:{job_id}",
+                        mapping={
+                            "status": repaired_status,
+                            "progress": repaired_progress,
+                            "url": repaired_url,
+                            "error": repaired_error,
+                            "title": db_job.get("title", ""),
+                            "description": db_job.get("description", ""),
+                        },
+                    )
+                except Exception:
+                    pass
+                job_state.update(
+                    {
+                        "status": repaired_status,
+                        "progress": str(repaired_progress),
+                        "url": repaired_url,
+                        "error": repaired_error,
+                        "title": db_job.get("title", ""),
+                        "description": db_job.get("description", ""),
+                    }
+                )
+                status_val = repaired_status
+                url_val = repaired_url
 
             if not url_val:
                 result = {
                     "status": "error",
                     "progress": int(job_state.get("progress", 100) or 100),
                     "url": "",
-                    "error": "Job was marked ready without a persisted download URL. Redeploy the worker with WORKER_URL/BACKEND_URL set correctly and regenerate this job.",
+                    "error": "Job completed without an available video URL. Please regenerate this job.",
                     "queue_position": 0,
                     "estimated_wait_mins": 0,
                 }
@@ -1714,7 +1634,6 @@ async def get_job_status(job_id: str):
         # Dead worker detection
         if status_val == "processing":
             heartbeat = job_state.get("heartbeat")
-            worker_id = job_state.get("worker_id")
             # Skip checking worker_alive to save a Redis read on every poll
             if heartbeat:
                 heartbeat_age = time.time() - float(heartbeat)
@@ -1745,33 +1664,35 @@ async def get_job_status(job_id: str):
                 process_times = redis_client.lrange("metrics:jobs:process_times", 0, 99)
                 avg_proc = sum(float(t) for t in process_times) / len(process_times) if process_times else 60.0
                 _queue_metrics_cache.update({"time": now_q, "q_len": q_len, "avg_proc": avg_proc})
-            
+
             queue_pos = min(_queue_metrics_cache["q_len"], 15)
             estimated_wait = round((queue_pos * _queue_metrics_cache["avg_proc"]) / 60)
-            
+
         result = {
             "status": status_val,
             "progress": int(job_state.get("progress", 0)),
-            "url": url_val or job_state.get("url", ""),
+            "url": _safe_status_url(job_id, url_val or job_state.get("url", "")),
             "title": job_state.get("title", ""),
             "description": job_state.get("description", ""),
-            "error": job_state.get("error", ""),
+            "error": _safe_status_error(job_state.get("error", "")),
             "queue_position": queue_pos,
             "estimated_wait_mins": estimated_wait,
             "version": int(job_state.get("version", 0))
         }
-        
+
         _status_cache[job_id] = (now, result)
-        
+
         # Periodic cleanup
         if len(_status_cache) > 1000:
             keys_to_delete = [k for k, v in _status_cache.items() if now - v[0] > 10.0]
             for k in keys_to_delete:
                 _status_cache.pop(k, None)
-                
+
         return result
-    except Exception as e:
-        return {"status": f"error: {str(e)}", "progress": 0}
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to retrieve job status")
 
 
 @app.get("/api/usage/today")
@@ -1850,45 +1771,146 @@ async def download_latest(niche: str, current_user=Depends(get_current_user)):
                                 "ResponseContentDisposition": f'attachment; filename="veedo_latest_{niche}.mp4"'},
                         ExpiresIn=3600,
                     )
-                except Exception:
-                    pass
+                except (BotoCoreError, ClientError) as err:
+                    print(f"❌ Failed to generate presigned URL for latest {niche} video: {err}")
+                    raise HTTPException(status_code=500, detail="Failed to generate download URL")
             return RedirectResponse(url=raw)
+    except HTTPException:
+        raise
     except Exception:
         pass
     return {"error": "Latest production build not found"}
 
 
+_LOCAL_NICHE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_LOCAL_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_ALLOWED_LOCAL_DOWNLOAD_EXTS = {".mp4", ".zip"}
+
+
+def _resolve_local_output_root():
+    from pathlib import Path
+
+    if os.getenv("AWS_LAMBDA_FUNCTION_NAME"):
+        return Path("/tmp/output").resolve()
+    configured = os.getenv("HUBIVE_OUTPUT_DIR", "").strip()
+    if configured:
+        return Path(configured).resolve()
+    return (Path(__file__).resolve().parent / "output").resolve()
+
+
+def _is_valid_local_download_params(niche: str, filename: str) -> bool:
+    from pathlib import Path
+    from urllib.parse import unquote
+
+    for raw in (niche, filename):
+        if not raw or "\x00" in raw or "\x00" in unquote(raw):
+            return False
+        decoded = unquote(raw)
+        if ".." in raw or ".." in decoded or "/" in raw or "\\" in raw or "/" in decoded or "\\" in decoded or ":" in raw or ":" in decoded:
+            return False
+
+    if not _LOCAL_NICHE_RE.fullmatch(niche):
+        return False
+    if not _LOCAL_FILENAME_RE.fullmatch(filename):
+        return False
+
+    file_path = Path(filename)
+    if file_path.is_absolute() or file_path.name != filename:
+        return False
+    if file_path.suffix.lower() not in _ALLOWED_LOCAL_DOWNLOAD_EXTS:
+        return False
+    return True
+
+
+def _resolve_contained_local_file(output_root, niche: str, filename: str):
+    from pathlib import Path
+
+    root_resolved = Path(output_root).resolve()
+    niche_dir = (root_resolved / niche).resolve()
+    try:
+        niche_dir.relative_to(root_resolved)
+    except ValueError:
+        return None
+    if niche_dir == root_resolved or not niche_dir.is_dir():
+        return None
+
+    direct = (niche_dir / filename).resolve()
+    try:
+        direct.relative_to(niche_dir)
+        if direct.is_file():
+            return direct
+    except ValueError:
+        return None
+
+    # Fallback: search timestamped subdirectories strictly inside niche_dir
+    for subdir in niche_dir.iterdir():
+        if not subdir.is_dir() or subdir.is_symlink():
+            continue
+        candidate = (subdir / filename).resolve()
+        try:
+            candidate.relative_to(niche_dir)
+        except ValueError:
+            continue
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _user_owns_local_file(user_id: str, niche: str, filename: str) -> bool:
+    try:
+        res = (
+            supabase.table("jobs")
+            .select("zip_url, niche, status")
+            .eq("user_id", user_id)
+            .eq("niche", niche)
+            .eq("status", "done")
+            .limit(200)
+            .execute()
+        )
+        rows = res.data or []
+    except Exception:
+        return False
+
+    for row in rows:
+        raw_url = str(row.get("zip_url") or "")
+        if not raw_url:
+            continue
+        # Match exact basename segment across S3 keys, presigned URLs, or legacy paths
+        clean = raw_url.split("?", 1)[0].rstrip("/")
+        last_segment = clean.replace("\\", "/").rsplit("/", 1)[-1]
+        if last_segment == filename:
+            return True
+    return False
+
+
 @app.get("/api/local_download/{niche}/{filename}")
-async def serve_local_zip(niche: str, filename: str):
-    from fastapi.responses import JSONResponse
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    file_path = os.path.join(base_dir, "output", niche, filename)
-    if not os.path.exists(file_path):
-        # Fallback: search all output subdirectories for the filename
-        output_dir = os.path.join(base_dir, "output")
-        for subdir in os.listdir(output_dir) if os.path.isdir(output_dir) else []:
-            candidate = os.path.join(output_dir, subdir, filename)
-            if os.path.exists(candidate):
-                file_path = candidate
-                break
-    if os.path.exists(file_path):
+async def serve_local_zip(niche: str, filename: str, current_user=Depends(get_current_user)):
+    if not _is_valid_local_download_params(niche, filename):
+        raise HTTPException(status_code=400, detail="Invalid download request")
+
+    if not _is_admin(current_user):
+        if not _user_owns_local_file(str(current_user.id), niche, filename):
+            raise HTTPException(status_code=403, detail="Access denied")
+
+    output_root = _resolve_local_output_root()
+    resolved_file = _resolve_contained_local_file(output_root, niche, filename)
+    if resolved_file is not None:
         media_type = "video/mp4" if filename.lower().endswith(".mp4") else "application/zip"
         return FileResponse(
-            path=file_path,
+            path=str(resolved_file),
             filename=filename,
             media_type=media_type,
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
     worker_url = os.getenv("WORKER_URL", "").rstrip("/")
-    backend_url = os.getenv("BACKEND_URL", "").rstrip("/")
     worker_download_url = f"{worker_url}/api/local_download/{niche}/{filename}" if worker_url else ""
 
     # If the backend does not have the file, try the worker instance if configured.
     if worker_download_url:
         return RedirectResponse(url=worker_download_url)
 
-    return JSONResponse(status_code=404, content={"error": "File not found", "path": file_path})
+    raise HTTPException(status_code=404, detail="File not found")
 
 
 @app.get("/api/my-videos")
@@ -1962,8 +1984,11 @@ async def get_video_url(job_id: str, download: bool = False, current_user=Depend
             Params=params,
             ExpiresIn=3600,
         )
-    except Exception as err:
+    except (BotoCoreError, ClientError) as err:
         print(f"❌ Failed to generate presigned URL for job {job_id}: {err}")
+        raise HTTPException(status_code=500, detail="Failed to generate presigned URL")
+    except Exception as err:
+        print(f"❌ Unexpected error generating presigned URL for job {job_id}: {err}")
         raise HTTPException(status_code=500, detail="Failed to generate presigned URL")
 
     return {"url": presigned_url, "expires_in": 3600}
@@ -2191,7 +2216,9 @@ async def upload_youtube_video(job_id: str, current_user=Depends(get_current_use
 
 
 @app.get("/api/metrics")
-async def get_metrics():
+async def get_metrics(current_user=Depends(get_current_user)):
+    if not _is_admin(current_user):
+        raise HTTPException(status_code=403, detail="Admin access required")
     try:
         if not redis_client:
             return {"status": "error", "error": "Redis is not configured."}
@@ -2230,8 +2257,10 @@ async def get_metrics():
             },
             "status": "healthy"
         }
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to retrieve metrics")
 
 
 @app.get("/api/admin/overview")
@@ -2248,7 +2277,7 @@ async def admin_overview(admin=Depends(get_admin_user)):
                 "billing": _billing_metadata(u),
                 "last_ip": _get_user_ip(str(u.id)),
                 "is_banned": _is_ip_banned(_get_user_ip(str(u.id)) or "") if _get_user_ip(str(u.id)) else False,
-                "is_admin_granted": bool((getattr(u, "user_metadata", None) or {}).get("is_admin")),
+                "is_admin_granted": bool((getattr(u, "app_metadata", None) or {}).get("is_admin")),
             }
             for u in users_res
         ]
@@ -2305,7 +2334,7 @@ async def admin_assign_plan(body: AdminAssignPlanRequest, admin=Depends(get_admi
     period_end = (datetime.now(timezone.utc) + timedelta(days=duration)).isoformat()
     now = _utc_now_iso()
 
-    current_metadata = getattr(user_resp.user, "user_metadata", None) or {}
+    current_metadata = getattr(user_resp.user, "app_metadata", None) or {}
     _update_user_billing(
         body.user_id,
         current_metadata,
@@ -2352,11 +2381,11 @@ async def add_admin(body: AdminEmailRequest, admin=Depends(get_admin_user)):
     if email in ADMIN_EMAILS:
         raise HTTPException(status_code=400, detail="This user is already a root admin (set via environment variable)")
 
-    current_metadata = getattr(target, "user_metadata", None) or {}
+    current_metadata = getattr(target, "app_metadata", None) or {}
     if current_metadata.get("is_admin"):
         raise HTTPException(status_code=400, detail="This user already has admin access")
 
-    supabase.auth.admin.update_user_by_id(str(target.id), {"user_metadata": {**current_metadata, "is_admin": True}})
+    supabase.auth.admin.update_user_by_id(str(target.id), {"app_metadata": {**current_metadata, "is_admin": True}})
     return {"message": f"{email} has been granted admin access.", "user_id": str(target.id), "email": email}
 
 
@@ -2374,9 +2403,9 @@ async def remove_admin(user_id: str, admin=Depends(get_admin_user)):
     if email in ADMIN_EMAILS:
         raise HTTPException(status_code=400, detail="Cannot revoke root admin access (set via environment variable)")
 
-    current_metadata = getattr(user_resp.user, "user_metadata", None) or {}
-    updated = {k: v for k, v in current_metadata.items() if k != "is_admin"}
-    supabase.auth.admin.update_user_by_id(user_id, {"user_metadata": updated})
+    current_metadata = getattr(user_resp.user, "app_metadata", None) or {}
+    updated = {**current_metadata, "is_admin": False}
+    supabase.auth.admin.update_user_by_id(user_id, {"app_metadata": updated})
     return {"message": f"Admin access revoked for {email}"}
 
 

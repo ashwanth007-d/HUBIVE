@@ -1,6 +1,5 @@
 import { createContext, useContext, useEffect, useState } from 'react'
 import { supabase } from '../lib/supabase'
-import { API_URL } from '../lib/api'
 // import { postYoutubeConnect } from '../lib/api' // YouTube OAuth disabled
 
 const AuthContext = createContext(null)
@@ -36,15 +35,13 @@ export function AuthProvider({ children }) {
   const signIn = (email, password) =>
     supabase.auth.signInWithPassword({ email, password })
 
-  const signUp = async (email, password) => {
-    const res = await fetch(`${API_URL}/api/auth/signup`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
+  const signUp = (email, password) => {
+    const emailRedirectTo = import.meta.env.VITE_SITE_URL || window.location.origin
+    return supabase.auth.signUp({
+      email,
+      password,
+      options: { emailRedirectTo },
     })
-    const data = await res.json()
-    if (!res.ok) return { error: { message: data.detail || 'Signup failed' } }
-    return { error: null }
   }
 
   const signInWithGoogle = (options = {}) => {
@@ -69,7 +66,7 @@ export function AuthProvider({ children }) {
 
   const signOut = () => supabase.auth.signOut()
 
-  const isAdmin = ADMIN_EMAILS.includes((user?.email || '').toLowerCase()) || !!(user?.user_metadata?.is_admin)
+  const isAdmin = ADMIN_EMAILS.includes((user?.email || '').toLowerCase()) || !!(user?.app_metadata?.is_admin)
 
   // YouTube OAuth connect flow disabled
   // useEffect(() => {

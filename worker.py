@@ -9,6 +9,10 @@ import redis
 import datetime
 import threading
 import concurrent.futures
+import multiprocessing
+import pickle
+import signal
+import subprocess
 import urllib.request
 from urllib.parse import unquote
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -27,6 +31,525 @@ WORKER_TTL_SECONDS = int(os.getenv("WORKER_TTL_SECONDS", "180"))
 
 CANCEL_REASON_DEFAULT = "Video Cancelled in Mid-of-Generation"
 
+# ==============================================================================
+# PHASE 1 PROCESS-ISOLATION HELPERS (not yet wired into main() job loop)
+# ==============================================================================
+_SIMPLE_SPEC_TYPES = (str, int, float, bool, type(None))
+
+
+def _validate_serializable_spec(value, _depth=0):
+    """Ensure only simple pickle/JSON-safe primitives cross the spawn boundary."""
+    if _depth > 4:
+        raise ValueError("job_spec nesting exceeds maximum allowed depth")
+    if isinstance(value, _SIMPLE_SPEC_TYPES):
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError("job_spec dictionary keys must be strings")
+            _validate_serializable_spec(v, _depth + 1)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_serializable_spec(item, _depth + 1)
+        return
+    raise TypeError(f"Unsupported non-primitive type in job_spec: {type(value).__name__}")
+
+
+def _close_pipe_quietly(conn):
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except (OSError, ValueError):
+        pass
+
+
+def _close_process_quietly(proc):
+    """Close a multiprocessing.Process handle only after it has exited."""
+    if proc is None:
+        return
+    try:
+        if proc.is_alive():
+            return
+    except (ValueError, OSError):
+        return
+    close = getattr(proc, "close", None)
+    if callable(close):
+        try:
+            close()
+        except (ValueError, OSError, AttributeError):
+            pass
+
+
+def _is_valid_confirmed_pgid(pgid, pid):
+    """Validate a child-confirmed POSIX process group ID strictly.
+
+    Rejects booleans, non-ints, values <= 1, PID mismatches, and the worker's
+    own process group ID so os.killpg cannot target the worker itself.
+    """
+    if isinstance(pgid, bool) or not isinstance(pgid, int):
+        return False
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return False
+    if pgid <= 1 or pgid != pid:
+        return False
+    if os.name != "nt" and hasattr(os, "getpgrp"):
+        try:
+            if pgid == os.getpgrp():
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _probe_pgid_empty(pgid):
+    """Return True only when os.killpg(pgid, 0) confirms the group is empty."""
+    try:
+        os.killpg(pgid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+
+
+def _drain_pipe_messages(conn, max_messages=32):
+    """Read all immediately available Pipe messages without blocking."""
+    messages = []
+    if conn is None:
+        return messages
+    for _ in range(max_messages):
+        try:
+            if not conn.poll(0):
+                break
+            msg = conn.recv()
+            if isinstance(msg, dict):
+                messages.append(msg)
+        except (EOFError, OSError, ValueError, pickle.UnpicklingError):
+            break
+    return messages
+
+
+def _terminate_process_tree(proc, confirmed_pgid=None, grace_seconds=2.0, kill_timeout=10.0):
+    """Terminate a spawned child process and its descendants safely per OS.
+
+    Returns a dict with:
+    - child_exited: True when the Python child process is no longer alive.
+    - exited: Backward-compatible alias for child_exited (does NOT imply tree cleanup).
+    - tree_verified: True only when platform-specific descendant cleanup was verified.
+    - method: Termination strategy executed.
+    - returncode: Child exit code if available.
+    - details: Bounded diagnostic notes.
+    """
+    if proc is None:
+        return {
+            "method": "none",
+            "child_exited": True,
+            "exited": True,
+            "tree_verified": True,
+            "returncode": None,
+            "details": "no process",
+        }
+
+    pid = proc.pid
+    child_already_exited = not proc.is_alive()
+    details = []
+    tree_verified = False
+
+    if os.name == "nt":
+        if child_already_exited:
+            proc.join(timeout=1.0)
+            return {
+                "method": "already_exited",
+                "child_exited": not proc.is_alive(),
+                "exited": not proc.is_alive(),
+                "tree_verified": False,
+                "returncode": proc.exitcode,
+                "details": "child already exited;descendants_not_verified",
+            }
+
+        method = "taskkill"
+        taskkill_ok = False
+        try:
+            res = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=kill_timeout,
+            )
+            if res.returncode == 0:
+                taskkill_ok = True
+            else:
+                stderr_txt = (res.stderr or b"").decode("utf-8", errors="ignore").strip()
+                details.append(f"taskkill_rc={res.returncode}:{stderr_txt[:200]}")
+        except subprocess.TimeoutExpired:
+            details.append(f"taskkill_timeout={kill_timeout}s")
+        except FileNotFoundError:
+            details.append("taskkill_not_found")
+        except Exception as err:
+            details.append(f"taskkill_error={type(err).__name__}")
+
+        proc.join(timeout=max(1.0, float(grace_seconds)))
+        if proc.is_alive():
+            method = "taskkill_fallback_kill"
+            taskkill_ok = False
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            proc.join(timeout=1.0)
+            if proc.is_alive() and hasattr(proc, "kill"):
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                proc.join(timeout=2.0)
+
+        child_exited = not proc.is_alive()
+        tree_verified = bool(taskkill_ok and child_exited)
+    else:
+        pgid_confirmed = _is_valid_confirmed_pgid(confirmed_pgid, pid)
+        if pgid_confirmed:
+            can_waitid = all(
+                hasattr(os, attr) for attr in ("waitid", "P_PID", "WEXITED", "WNOWAIT", "WNOHANG")
+            )
+            if child_already_exited:
+                method = "already_exited_killpg"
+                details.append("child_already_exited")
+                group_empty = _probe_pgid_empty(confirmed_pgid)
+                if not group_empty:
+                    try:
+                        os.killpg(confirmed_pgid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        group_empty = True
+                    except OSError as err:
+                        details.append(f"sigterm_err={err}")
+                    if not group_empty:
+                        wait_end = time.monotonic() + min(max(0.1, float(grace_seconds)), 0.5)
+                        while time.monotonic() < wait_end:
+                            if _probe_pgid_empty(confirmed_pgid):
+                                group_empty = True
+                                break
+                            time.sleep(0.05)
+                    if not group_empty:
+                        try:
+                            os.killpg(confirmed_pgid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            group_empty = True
+                        except OSError as err:
+                            details.append(f"sigkill_err={err}")
+                    if not group_empty:
+                        verify_end = time.monotonic() + min(max(0.2, float(kill_timeout)), 2.0)
+                        while time.monotonic() < verify_end:
+                            if _probe_pgid_empty(confirmed_pgid):
+                                group_empty = True
+                                break
+                            time.sleep(0.05)
+                proc.join(timeout=1.0)
+                child_exited = not proc.is_alive()
+                tree_verified = bool(group_empty and child_exited)
+            elif can_waitid:
+                method = "killpg"
+                try:
+                    os.killpg(confirmed_pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except OSError as err:
+                    details.append(f"sigterm_err={err}")
+
+                # Keep the child unreaped (WNOWAIT) so its PID/PGID cannot be reused
+                # before we verify and SIGKILL any surviving grandchildren.
+                grace_end = time.monotonic() + max(0.05, float(grace_seconds))
+                group_empty = False
+                while time.monotonic() < grace_end:
+                    if _probe_pgid_empty(confirmed_pgid):
+                        group_empty = True
+                        break
+                    try:
+                        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                    except ChildProcessError:
+                        break
+                    except OSError as err:
+                        details.append(f"waitid_err={err}")
+                        break
+                    time.sleep(0.05)
+
+                if not group_empty:
+                    group_empty = _probe_pgid_empty(confirmed_pgid)
+                if not group_empty:
+                    try:
+                        os.killpg(confirmed_pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        group_empty = True
+                    except OSError as err:
+                        details.append(f"sigkill_err={err}")
+
+                # Reap child only after final process-group signal has been sent.
+                proc.join(timeout=min(max(1.0, float(kill_timeout)), 5.0))
+                child_exited = not proc.is_alive()
+
+                if not group_empty and child_exited:
+                    verify_end = time.monotonic() + min(max(0.2, float(kill_timeout)), 2.0)
+                    while time.monotonic() < verify_end:
+                        if _probe_pgid_empty(confirmed_pgid):
+                            group_empty = True
+                            break
+                        time.sleep(0.05)
+                tree_verified = bool(group_empty and child_exited)
+            else:
+                # Conservative fallback when non-reaping waitid is unavailable:
+                # do not risk signalling a reused PGID after joining/reaping.
+                method = "killpg_conservative_no_waitid"
+                details.append("waitid_unsupported")
+                try:
+                    os.killpg(confirmed_pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except OSError as err:
+                    details.append(f"sigterm_err={err}")
+                proc.join(timeout=max(0.5, float(grace_seconds)))
+                if proc.is_alive() and hasattr(proc, "kill"):
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    proc.join(timeout=2.0)
+                child_exited = not proc.is_alive()
+                tree_verified = False
+        else:
+            # Never call os.killpg without a valid, confirmed child process group.
+            if child_already_exited:
+                proc.join(timeout=1.0)
+                child_exited = not proc.is_alive()
+                return {
+                    "method": "already_exited",
+                    "child_exited": child_exited,
+                    "exited": child_exited,
+                    "tree_verified": False,
+                    "returncode": proc.exitcode,
+                    "details": "child already exited;pgid_not_confirmed",
+                }
+            method = "direct_process_unconfirmed_pgid"
+            details.append("pgid_not_confirmed")
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            proc.join(timeout=max(0.5, float(grace_seconds)))
+            if proc.is_alive() and hasattr(proc, "kill"):
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                proc.join(timeout=2.0)
+            child_exited = not proc.is_alive()
+            tree_verified = False
+
+    return {
+        "method": method,
+        "child_exited": child_exited,
+        "exited": child_exited,
+        "tree_verified": tree_verified,
+        "returncode": proc.exitcode,
+        "details": ";".join(details),
+    }
+
+
+def run_in_isolated_process(
+    job_spec,
+    timeout_seconds=300.0,
+    *,
+    child_target=None,
+    poll_interval=0.25,
+    startup_timeout=None,
+    on_timeout=None,
+    should_cancel=None,
+    grace_seconds=2.0,
+    kill_timeout=10.0,
+):
+    """Run a picklable child target in a spawned process with a hard deadline.
+
+    Uses `multiprocessing.get_context("spawn")` and `Pipe(duplex=False)`.
+    Always drains available Pipe messages before joining and closes both ends
+    of the Pipe reliably.
+    """
+    if not isinstance(job_spec, dict):
+        raise TypeError("job_spec must be a dict of serializable primitives")
+    _validate_serializable_spec(job_spec)
+
+    if child_target is None:
+        from worker_child import run_job_child
+        child_target = run_job_child
+
+    ctx = multiprocessing.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe(duplex=False)
+    proc = ctx.Process(target=child_target, args=(job_spec, child_conn), daemon=False)
+
+    ready = False
+    confirmed_pgid = None
+    paths = {}
+    result_msg = None
+    term_info = None
+    outcome = None
+    child_pid = None
+    exitcode = None
+    started = False
+
+    def _consume(messages):
+        nonlocal ready, confirmed_pgid, result_msg
+        for msg in messages:
+            msg_type = msg.get("type")
+            if msg_type == "ready":
+                ready = True
+                pgid = msg.get("pgid")
+                if _is_valid_confirmed_pgid(pgid, proc.pid):
+                    confirmed_pgid = pgid
+            elif msg_type == "paths":
+                if msg.get("tmp_dir"):
+                    paths["tmp_dir"] = msg["tmp_dir"]
+                if msg.get("niche_dir"):
+                    paths["niche_dir"] = msg["niche_dir"]
+            elif msg_type == "result":
+                result_msg = msg
+
+    try:
+        proc.start()
+        started = True
+        child_pid = proc.pid
+        # Parent must close its copy of the write end so EOF works if child dies.
+        _close_pipe_quietly(child_conn)
+        child_conn = None
+
+        now = time.monotonic()
+        deadline = now + max(0.01, float(timeout_seconds))
+        startup_deadline = (
+            now + max(0.01, float(startup_timeout)) if startup_timeout is not None else None
+        )
+        poll_slice_cap = max(0.01, float(poll_interval))
+
+        while True:
+            remaining = deadline - time.monotonic()
+            wait_time = min(poll_slice_cap, max(0.0, remaining))
+            try:
+                if parent_conn.poll(wait_time):
+                    _consume(_drain_pipe_messages(parent_conn))
+            except (EOFError, OSError, ValueError):
+                pass
+
+            if result_msg is not None:
+                outcome = result_msg.get("outcome", "error")
+                break
+
+            if should_cancel is not None:
+                try:
+                    cancelled = bool(should_cancel())
+                except Exception:
+                    cancelled = False
+                if cancelled:
+                    term_info = _terminate_process_tree(
+                        proc,
+                        confirmed_pgid=confirmed_pgid,
+                        grace_seconds=grace_seconds,
+                        kill_timeout=kill_timeout,
+                    )
+                    outcome = "cancelled"
+                    break
+
+            if not proc.is_alive():
+                # Drain any final message flushed just before exit.
+                _consume(_drain_pipe_messages(parent_conn))
+                if result_msg is not None:
+                    outcome = result_msg.get("outcome", "error")
+                else:
+                    outcome = "startup_failed" if not ready else "error"
+                break
+
+            current_now = time.monotonic()
+            if startup_deadline is not None and not ready and current_now >= startup_deadline:
+                term_info = _terminate_process_tree(
+                    proc,
+                    confirmed_pgid=confirmed_pgid,
+                    grace_seconds=grace_seconds,
+                    kill_timeout=kill_timeout,
+                )
+                outcome = "startup_timeout"
+                break
+
+            if current_now >= deadline:
+                if on_timeout is not None:
+                    try:
+                        on_timeout()
+                    except Exception:
+                        pass
+                term_info = _terminate_process_tree(
+                    proc,
+                    confirmed_pgid=confirmed_pgid,
+                    grace_seconds=grace_seconds,
+                    kill_timeout=kill_timeout,
+                )
+                outcome = "timeout"
+                break
+    finally:
+        if started:
+            # Drain any leftover messages before joining to prevent pipe deadlock.
+            if parent_conn is not None:
+                _consume(_drain_pipe_messages(parent_conn))
+            if proc.is_alive():
+                proc.join(timeout=2.0)
+                if proc.is_alive():
+                    term_info = _terminate_process_tree(
+                        proc,
+                        confirmed_pgid=confirmed_pgid,
+                        grace_seconds=grace_seconds,
+                        kill_timeout=kill_timeout,
+                    )
+            else:
+                proc.join(timeout=1.0)
+            exitcode = proc.exitcode
+            _close_process_quietly(proc)
+        _close_pipe_quietly(parent_conn)
+        _close_pipe_quietly(child_conn)
+
+    response = {
+        "outcome": outcome or "error",
+        "ready": ready,
+        "pid": child_pid,
+        "confirmed_pgid": confirmed_pgid,
+        "exitcode": exitcode,
+        "paths": paths,
+        "terminated": term_info,
+        "child_exited": term_info["child_exited"] if term_info is not None else (started and exitcode is not None),
+        "tree_verified": term_info["tree_verified"] if term_info is not None else None,
+    }
+    if result_msg is not None:
+        for key in (
+            "url",
+            "title",
+            "description",
+            "reason",
+            "terminal_status",
+            "error_type",
+            "error_message",
+            "traceback_tail",
+        ):
+            if key in result_msg:
+                response[key] = result_msg[key]
+    elif outcome == "timeout":
+        response["error_type"] = "TimeoutError"
+        response["error_message"] = f"Child process timed out after {timeout_seconds}s"
+    elif outcome == "startup_timeout":
+        response["error_type"] = "TimeoutError"
+        response["error_message"] = f"Child process did not send ready handshake within {startup_timeout}s"
+    elif outcome == "startup_failed":
+        response["error_type"] = "RuntimeError"
+        response["error_message"] = f"Child process exited before ready handshake (exitcode={response['exitcode']})"
+    elif outcome == "error":
+        response["error_type"] = "RuntimeError"
+        response["error_message"] = f"Child process exited unexpectedly without result (exitcode={response['exitcode']})"
+
+    return response
+
 
 def _log_event(event: str, **fields):
     payload = {"event": event, "ts": datetime.datetime.utcnow().isoformat(), **fields}
@@ -38,11 +561,11 @@ def _log_event(event: str, **fields):
 def _refund_free_trial_credit(user_id: str):
     try:
         user_resp = supabase.auth.admin.get_user_by_id(user_id)
-        metadata = getattr(user_resp.user, "user_metadata", {}) or {}
+        metadata = getattr(user_resp.user, "app_metadata", {}) or {}
         trial_used = int(metadata.get("free_trial_videos_used", 0))
         if trial_used > 0:
             metadata["free_trial_videos_used"] = trial_used - 1
-            supabase.auth.admin.update_user_by_id(user_id, {"user_metadata": metadata})
+            supabase.auth.admin.update_user_by_id(user_id, {"app_metadata": metadata})
             print(f"💰 Refunded 1 free trial credit for user {user_id}")
     except Exception as refund_err:
         print(f"❌ Failed to refund free trial credit: {refund_err}")
@@ -272,6 +795,7 @@ def main():
             success = False
             
             cancelled = False
+            skip_processing_removal = False
             while attempt < max_attempts and not success:
                 attempt += 1
                 try:
@@ -344,8 +868,8 @@ def main():
                                 if not url:
                                     raise RuntimeError(
                                         "Engine returned no URL — S3 upload likely failed. "
-                                        "Check AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, "
-                                        "S3_BUCKET_NAME, and IAM bucket permissions."
+                                        "Check your AWS credential chain (`aws configure` or IAM role), "
+                                        "S3_BUCKET_NAME, AWS_REGION, and IAM bucket permissions."
                                     )
                             except JobCancelledError as cancel_err:
                                 raise cancel_err
@@ -429,21 +953,38 @@ def main():
                         time.sleep(delay)
                     else:
                         print(f"💀 [Worker] Job {job_id} failed this attempt cycle after {max_attempts} attempts.")
-                        
+                        skip_processing_removal = False
+
                         if retries < 2:
                             print(f"🔄 Re-queueing job {job_id} (Retry {retries + 1}/2)")
                             job["retries"] = retries + 1
-                            if retries == 0:
-                                redis_client.lpush("queue:video_jobs", json.dumps(job))
-                            else:
-                                redis_client.rpush("queue:video_jobs", json.dumps(job))
+                            try:
+                                if retries == 0:
+                                    redis_client.lpush("queue:video_jobs", json.dumps(job))
+                                else:
+                                    redis_client.rpush("queue:video_jobs", json.dumps(job))
+                                try:
+                                    redis_client.hset(
+                                        f"job:{job_id}",
+                                        mapping={
+                                            "status": "queued",
+                                            "heartbeat": time.time(),
+                                        },
+                                    )
+                                    redis_client.hincrby(f"job:{job_id}", "version", 1)
+                                except Exception as status_err:
+                                    print(f"⚠️ Failed to update Redis queued status for job {job_id}: {status_err}")
+                            except Exception as requeue_err:
+                                # Keep job in processing queue so it is not silently lost.
+                                skip_processing_removal = True
+                                print(f"❌ Failed to re-queue job {job_id}: {requeue_err}")
                         else:
                             print(f"💀💀 [Worker] Job {job_id} failed permanently. Sending to DLQ.")
-                            
+
                             # MUST DO REFUND FIRST before any Redis operations that might fail!
                             if job.get("watermark", False) and user_id:
                                 _refund_free_trial_credit(user_id)
-                                
+
                             try:
                                 pipe = redis_client.pipeline()
                                 pipe.hset(
@@ -460,39 +1001,60 @@ def main():
                                 pipe.execute()
                             except Exception as pipe_err:
                                 print(f"⚠️ Failed to update Redis DLQ state (likely rate limit): {pipe_err}")
-                                
-                            # Step 5: Stage-Level Failure Metrics
-                        last_progress = int(redis_client.hget(f"job:{job_id}", "progress") or 0)
-                        stage = "unknown"
-                        if last_progress <= 5: stage = "script"
-                        elif last_progress <= 25: stage = "assets"
-                        elif last_progress <= 90: stage = "assembly"
-                        else: stage = "upload"
-                        redis_client.incr(f"metrics:failures:stage:{stage}")
-                        
-                        # Move to dead letter queue
-                        redis_client.lpush("queue:dead_letter", job_data_str)
-                        # Bounding dead letter queue to 1000 items
-                        redis_client.ltrim("queue:dead_letter", 0, 99)
-                        
-                        # Step 4: DLQ Persistence to Supabase DB (Replaces local file)
-                        error_trace = traceback.format_exc()
-                        try:
-                            supabase.table("jobs").update({
-                                "status": "failed", 
-                                "progress": 0,
-                                "error": error_trace
-                            }).eq("id", job_id).execute()
-                        except Exception as db_err:
-                            print(f"❌ Failed to mark job as failed in Supabase: {db_err}")
-                            
-                        # Record Failed Metrics
-                        redis_client.incr("metrics:jobs:total")
-                        redis_client.incr("metrics:jobs:failed")
+
+                            # Step 5: Stage-Level Failure Metrics (terminal failure only)
+                            try:
+                                last_progress = int(redis_client.hget(f"job:{job_id}", "progress") or 0)
+                                stage = "unknown"
+                                if last_progress <= 5: stage = "script"
+                                elif last_progress <= 25: stage = "assets"
+                                elif last_progress <= 90: stage = "assembly"
+                                else: stage = "upload"
+                                redis_client.incr(f"metrics:failures:stage:{stage}")
+                            except Exception as metric_err:
+                                print(f"⚠️ Failed to record stage failure metric for job {job_id}: {metric_err}")
+
+                            # Move to dead letter queue (terminal failure only)
+                            dlq_persisted = False
+                            try:
+                                redis_client.lpush("queue:dead_letter", job_data_str)
+                                # Bounding dead letter queue to 100 items
+                                redis_client.ltrim("queue:dead_letter", 0, 99)
+                                dlq_persisted = True
+                            except Exception as dlq_err:
+                                print(f"❌ Failed to push job {job_id} to DLQ: {dlq_err}")
+
+                            # Step 4: DLQ Persistence to Supabase DB (terminal failure only)
+                            db_persisted = False
+                            error_trace = traceback.format_exc()
+                            try:
+                                supabase.table("jobs").update({
+                                    "status": "failed",
+                                    "progress": 0,
+                                    "error": error_trace
+                                }).eq("id", job_id).execute()
+                                db_persisted = True
+                            except Exception as db_err:
+                                print(f"❌ Failed to mark job as failed in Supabase: {db_err}")
+
+                            if not dlq_persisted and not db_persisted:
+                                # Preserve in processing queue so the job is not silently lost.
+                                skip_processing_removal = True
+
+                            # Record Failed Metrics (terminal failure only)
+                            try:
+                                redis_client.incr("metrics:jobs:total")
+                                redis_client.incr("metrics:jobs:failed")
+                            except Exception as metric_err:
+                                print(f"⚠️ Failed to record terminal failure metrics for job {job_id}: {metric_err}")
+
+                        if skip_processing_removal:
+                            break
             
             # Finally block per-job execution
-            # Remove job from processing queue (whether success or terminal failure)
-            redis_client.lrem("queue:video_jobs_processing", 1, job_data_str)
+            # Remove job from processing queue (unless requeue or terminal persistence failed)
+            if not skip_processing_removal:
+                redis_client.lrem("queue:video_jobs_processing", 1, job_data_str)
             
             # Release user concurrency lock if it exists (legacy, we now use Supabase counting)
             if user_key:

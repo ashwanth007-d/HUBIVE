@@ -4,10 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { Helmet } from 'react-helmet-async'
 import { Mail, Lock, AlertCircle, Loader } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
-import { API_URL } from '../lib/api'
 import Logo from '../components/Logo'
-
-const API_URL_VALUE = API_URL
 
 export default function Login() {
   const [tab, setTab] = useState('login')
@@ -17,11 +14,12 @@ export default function Login() {
   const [loading, setLoading] = useState(false)
   const [successMsg, setSuccessMsg] = useState('')
 
-  const { signIn, signInWithGoogle } = useAuth()
+  const { signIn, signUp, signInWithGoogle } = useAuth()
   const navigate = useNavigate()
 
   const handleSubmit = async (e) => {
     e.preventDefault()
+    if (loading) return
     setError('')
     setSuccessMsg('')
     setLoading(true)
@@ -40,16 +38,16 @@ export default function Login() {
         }
       }
     } else {
-      const res = await fetch(`${API_URL_VALUE}/api/auth/signup`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
-      })
-      const data = await res.json()
-      if (!res.ok) {
-        setError(data.detail || 'Registration failed.')
+      const { data, error } = await signUp(email, password)
+      if (error) {
+        setError(error.message || 'Registration failed.')
+      } else if (data?.session) {
+        const adminEmails = (import.meta.env.VITE_ADMIN_EMAILS || import.meta.env.VITE_ADMIN_EMAIL || '')
+          .split(',').map(e => e.trim().toLowerCase()).filter(Boolean)
+        const isAdminUser = adminEmails.includes((data?.user?.email || '').toLowerCase()) || !!(data?.user?.app_metadata?.is_admin)
+        navigate(isAdminUser ? '/admin' : '/dashboard')
       } else {
-        setSuccessMsg('Account created! You can now sign in.')
+        setSuccessMsg('Account created! Please check your email to confirm your account before signing in.')
         setTab('login')
         setPassword('')
       }

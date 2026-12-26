@@ -10,10 +10,13 @@ import shutil
 import random
 import hashlib
 import asyncio
+import threading
+import unicodedata
 import edge_tts
 import subprocess
 import imageio_ffmpeg
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -22,30 +25,46 @@ from dotenv import load_dotenv
 from supabase import create_client, Client
 from supabase import create_client, Client
 
-load_dotenv()
+_ROOT_ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+load_dotenv(_ROOT_ENV_PATH)
 
-def parse_env_pool(env_name, fallback_prefix=None):
-    val = os.getenv(env_name)
-    keys = []
-    if val:
-        val = val.strip()
-        if val.startswith("{") and val.endswith("}"):
-            val = val[1:-1]
-        keys = [k.strip() for k in val.split(",") if k.strip()]
-
-    if not keys and fallback_prefix:
-        keys = [k for k in [os.getenv(f"{fallback_prefix}{i}") for i in range(1, 10)] if k]
-    return keys
+from engines.media_providers import (
+    DEFAULT_PROVIDER_ORDER,
+    download_video_file,
+    fetch_stock_video_candidates,
+    get_coverr_keys,
+    get_pexels_keys,
+    get_pixabay_keys,
+    invalidate_cached_provider,
+    parse_env_pool,
+    pick_next_candidate,
+)
 
 # Environment Config (Multi-Key Pool)
-PEXELS_KEYS = parse_env_pool("PEXELS", fallback_prefix="PEXELS")
+COVERR_KEYS = get_coverr_keys()
+PIXABAY_KEYS = get_pixabay_keys()
+PEXELS_KEYS = get_pexels_keys()
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE")
-S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME", "veedo-gen-bucket")
-AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
+S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME", "hubive-video-storage-2026").strip()
+AWS_REGION = os.getenv("AWS_REGION", "ap-south-1").strip()
 
 # API Pools
 GROQ_KEYS = parse_env_pool("GROQ_API", fallback_prefix="GROQ_API")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+# Limit simultaneous Edge TTS WebSocket streams to reduce close code 1006 throttling.
+_TTS_SEMAPHORE = threading.Semaphore(2)
+
+# Explicit FFmpeg subprocess timeouts (seconds)
+TTS_FFMPEG_TIMEOUT_SECONDS = 60
+AUDIO_CONCAT_TIMEOUT_SECONDS = 120
+AUDIO_MIX_TIMEOUT_SECONDS = 120
+CLIP_PREPROCESS_TIMEOUT_SECONDS = 240
+FALLBACK_CLIP_TIMEOUT_SECONDS = 60
+FINAL_RENDER_TIMEOUT_SECONDS = 600
+
+# Terminal job states that must stop execution and never be overwritten with "done"
+TERMINAL_JOB_STATES = frozenset({"cancelled", "error", "failed"})
 
 # Global Redis Cache (optional — disabled when REDIS_URL is not set)
 import redis
@@ -63,44 +82,53 @@ def _log_event(event: str, **fields):
     except Exception:
         print(f"[event] {event} {fields}")
 
-def upload_to_s3(local_path, niche, filename, content_type="application/zip"):
-    s3_key = f"exports/{niche}/{filename}"
-    file_size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
-    print(f"📤 [S3] Uploading {filename} ({file_size} bytes) to {s3_key}")
-    from botocore.config import Config
-    s3_client = boto3.client(
+def get_s3_client(region_name=None):
+    region = (region_name or AWS_REGION or "ap-south-1").strip()
+    return boto3.client(
         "s3",
-        region_name=AWS_REGION,
-        endpoint_url=f"https://s3.{AWS_REGION}.amazonaws.com" if AWS_REGION != "us-east-1" else None,
-        config=Config(signature_version="s3v4")
+        region_name=region,
+        endpoint_url=f"https://s3.{region}.amazonaws.com" if region != "us-east-1" else None,
+        config=Config(signature_version="s3v4"),
     )
+
+
+def upload_to_s3(local_path, niche, filename, content_type="application/zip"):
+    if not local_path or not os.path.isfile(local_path):
+        raise FileNotFoundError(f"S3 upload failed: local file not found at {local_path}")
+    bucket = (S3_BUCKET_NAME or os.getenv("S3_BUCKET_NAME", "")).strip()
+    if not bucket:
+        raise ValueError("S3 upload failed: S3_BUCKET_NAME is not configured")
+
+    s3_key = f"exports/{niche}/{filename}"
+    file_size = os.path.getsize(local_path)
+    print(f"📤 [S3] Uploading {filename} ({file_size} bytes) to s3://{bucket}/{s3_key}")
+    s3_client = get_s3_client()
     try:
         s3_client.upload_file(
             local_path,
-            S3_BUCKET_NAME,
+            bucket,
             s3_key,
             ExtraArgs={"ContentType": content_type},
         )
     except (BotoCoreError, ClientError) as err:
-        raise Exception(f"S3 upload failed: {err}")
-    
-    print(f"✅ [S3] Upload complete: s3://{S3_BUCKET_NAME}/{s3_key}")
+        raise RuntimeError(f"S3 upload failed for s3://{bucket}/{s3_key}: {err}") from err
+
+    print(f"✅ [S3] Upload complete: s3://{bucket}/{s3_key}")
     # Return the S3 key so the API layer can issue fresh presigned URLs on demand.
     return s3_key
 
 def call_groq(prompt, json_mode=True, system_message=None):
-    """Primary Generator: Groq (Llama 3.3 70B) for 2s generation."""
+    """Primary Generator: Groq using configurable GROQ_MODEL."""
     messages = []
     if system_message:
         messages.append({"role": "system", "content": system_message})
     messages.append({"role": "user", "content": prompt})
+    kwargs = {"model": GROQ_MODEL, "messages": messages}
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
     for i, client in enumerate(groq_clients):
         try:
-            resp = client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
-                messages=messages,
-                response_format={"type": "json_object"} if json_mode else None
-            )
+            resp = client.chat.completions.create(**kwargs)
             return resp.choices[0].message.content
         except Exception as e:
             print(f"Groq Key {i+1} failed: {e}")
@@ -118,15 +146,17 @@ class BaseShortsEngine:
         if os.getenv("AWS_LAMBDA_FUNCTION_NAME"):
             self.output_base = f"/tmp/output/{self.niche}"
         else:
-            self.output_base = f"output/{self.niche}"
+            output_root = os.getenv("HUBIVE_OUTPUT_DIR", "output").strip() or "output"
+            self.output_base = os.path.join(output_root, self.niche)
         os.makedirs(self.output_base, exist_ok=True)
         self.instructions = instructions or {}
         self.script_language = script_language  # Full language name for LLM prompts (e.g. "Tamil", "Hindi")
         self.watermark = watermark  # If True, overlay FREE TRIAL watermark tiles on the video
         self.job_id = job_id
 
-        # Asset Rotation: Avoid consecutive repeats
+        # Asset Rotation: Avoid consecutive repeats (thread-safe across download workers)
         self.recent_visuals = deque(maxlen=15)
+        self._visuals_lock = threading.Lock()
         self.visuals_cache = {}
 
         self.styles = {
@@ -145,6 +175,13 @@ class BaseShortsEngine:
             },
             "ta": { "money": ("ta-IN-ValluvarNeural", "+5%", "+0Hz"), "healthy_foods": ("ta-IN-PallaviNeural", "+5%", "+0Hz"), "creepy_story_telling": ("ta-IN-ValluvarNeural", "-15%", "-5Hz"), "default": ("ta-IN-PallaviNeural", "+0%", "+0Hz") },
             "hi": { "money": ("hi-IN-SwaraNeural", "+5%", "+0Hz"), "healthy_foods": ("hi-IN-SwaraNeural", "+5%", "+0Hz"), "creepy_story_telling": ("hi-IN-SwaraNeural", "-15%", "-5Hz"), "default": ("hi-IN-SwaraNeural", "+0%", "+0Hz") }
+        }
+        self.voice_fallbacks = {
+            "en": [
+                ("en-US-GuyNeural", "+5%", "+0Hz"),
+                ("en-US-AriaNeural", "+5%", "+0Hz"),
+                ("en-US-RogerNeural", "+5%", "+0Hz"),
+            ]
         }
 
         self.strategy = {
@@ -169,25 +206,65 @@ class BaseShortsEngine:
     def _cancel_reason(self):
         return "Video Cancelled in Mid-of-Generation"
 
-    def _is_cancelled(self):
+    def _get_redis_job_status(self):
         if not self.job_id or not redis_client:
-            return False
+            return None
         try:
             status = redis_client.hget(f"job:{self.job_id}", "status")
-            return str(status or "").lower() == "cancelled"
+            return str(status or "").strip().lower() or None
         except Exception:
-            return False
+            return None
+
+    def _is_cancelled(self):
+        return self._get_redis_job_status() in TERMINAL_JOB_STATES
 
     def _raise_if_cancelled(self, stage, content_hash=None):
         if not self._is_cancelled():
             return
-        print(f"[Cancel] Job {self.job_id} cancelled during {stage}.")
+        status = self._get_redis_job_status() or "cancelled"
+        print(f"[Cancel] Job {self.job_id} stopped during {stage} (status={status}).")
         if content_hash:
             try:
                 supabase.table("videos").delete().eq("content_hash", content_hash).execute()
             except Exception as cleanup_err:
                 print(f"[Cancel] Failed to cleanup reserved video row: {cleanup_err}")
-        raise JobCancelledError(self._cancel_reason())
+        reason = self._cancel_reason() if status == "cancelled" else f"Job stopped in terminal state: {status}"
+        raise JobCancelledError(reason)
+
+    def _mark_job_done_if_processing(self, job_id, s3_key):
+        """Update Supabase job to done ONLY if it is still in 'processing' state."""
+        payload_full = {
+            "status": "done",
+            "progress": 100,
+            "zip_url": s3_key,
+            "youtube_status": "ready_for_approval",
+            "youtube_ready_at": datetime.utcnow().isoformat(),
+            "youtube_error": None,
+        }
+        payload_minimal = {"status": "done", "progress": 100, "zip_url": s3_key}
+        try:
+            res = (
+                supabase.table("jobs")
+                .update(payload_full)
+                .eq("id", job_id)
+                .eq("status", "processing")
+                .execute()
+            )
+        except Exception as update_err:
+            _log_event("youtube_status_update_failed", job_id=job_id, error=str(update_err))
+            res = (
+                supabase.table("jobs")
+                .update(payload_minimal)
+                .eq("id", job_id)
+                .eq("status", "processing")
+                .execute()
+            )
+        updated_rows = getattr(res, "data", None)
+        if updated_rows is not None and len(updated_rows) == 0:
+            print(f"⚠️ [StateGuard] Skipped marking job {job_id} as done (no longer in 'processing' state).")
+            _log_event("job_done_update_skipped_terminal", job_id=job_id)
+            return False
+        return True
 
     def get_lang_timing(self):
         timing_map = {
@@ -360,11 +437,24 @@ class BaseShortsEngine:
 
     def clean_script(self, text):
         import re
-        text = re.sub(r'\[.*?\]', '', text)
+        text = re.sub(r'\[.*?\]', '', str(text or ""))
         text = re.sub(r'\/.*?\/', '', text)
         text = re.sub(r'\w+:', '', text)
         text = text.replace("$", " dollars ").replace("GPT", " G P T ")
-        return " ".join(text.split())
+        # Strip emojis/pictographs (So) and control/format/surrogate/private-use chars
+        # while preserving letters, combining marks (Tamil/Hindi vowel signs), numbers, and punctuation.
+        cleaned_chars = []
+        for ch in text:
+            if ch.isspace():
+                cleaned_chars.append(" ")
+                continue
+            cat = unicodedata.category(ch)
+            if cat in ("Cc", "Cf", "Cs", "Co", "So"):
+                continue
+            if ord(ch) in (0x200D, 0xFE0E, 0xFE0F):
+                continue
+            cleaned_chars.append(ch)
+        return " ".join("".join(cleaned_chars).split())
 
     def is_duplicate(self, content_hash):
         try:
@@ -374,32 +464,92 @@ class BaseShortsEngine:
         return False
 
     def generate_voice(self, text, output_path, lang=None):
-        lang = lang or self.language
+        lang = (lang or self.language).lower()
         self._raise_if_cancelled("tts_start")
-        async def _tts_task():
-            clean_text = self.clean_script(text)
-            lang_cfg = self.voice_mapping.get(lang, self.voice_mapping["en"])
-            v, r, p = lang_cfg.get(self.niche, lang_cfg.get("default", ("en-US-AndrewMultilingualNeural", "0%", "0Hz")))
+
+        clean_text = self.clean_script(text)
+        if not clean_text:
+            print(f"❌ TTS input text is empty after cleaning for {output_path}")
+            return False
+
+        lang_cfg = self.voice_mapping.get(lang, self.voice_mapping["en"])
+        primary = lang_cfg.get(self.niche, lang_cfg.get("default", ("en-US-AndrewMultilingualNeural", "0%", "0Hz")))
+        voice_candidates = [primary]
+        seen_voices = {primary[0]}
+        for fb in self.voice_fallbacks.get(lang, []):
+            if fb[0] not in seen_voices:
+                voice_candidates.append(fb)
+                seen_voices.add(fb[0])
+        # For languages without extra fallback voices (ta/hi), retry primary once.
+        if len(voice_candidates) == 1:
+            voice_candidates.append(primary)
+
+        async def _synthesize_mp3(voice_tuple, tmp_mp3):
+            v, r, p = voice_tuple
             communicate = edge_tts.Communicate(clean_text, v, rate=r, pitch=p)
-            tmp_mp3 = output_path.replace(".wav", ".mp3")
             with open(tmp_mp3, "wb") as f:
                 async for chunk in communicate.stream():
-                    if chunk["type"] == "audio": f.write(chunk["data"])
+                    if chunk["type"] == "audio":
+                        f.write(chunk["data"])
                     self._raise_if_cancelled("tts_stream")
+
+        def _convert_to_wav(tmp_mp3):
             FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
-            audio_res = subprocess.run([FFMPEG_BIN, '-y', '-i', tmp_mp3, '-ar', '44100', '-ac', '2', output_path], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                audio_res = subprocess.run(
+                    [FFMPEG_BIN, '-y', '-i', tmp_mp3, '-ar', '44100', '-ac', '2', output_path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=TTS_FFMPEG_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"❌ FFMPEG TTS CONVERT TIMEOUT after {TTS_FFMPEG_TIMEOUT_SECONDS}s: {output_path}")
+                return False
             if audio_res.returncode != 0:
                 print("❌ FFMPEG TTS CONVERT ERROR:")
                 print(audio_res.stderr.decode('utf-8', errors='ignore'))
-            if os.path.exists(tmp_mp3): os.remove(tmp_mp3)
-        try:
-            asyncio.run(_tts_task())
+                return False
+            if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+                print(f"❌ TTS output WAV missing or empty: {output_path}")
+                return False
             return True
-        except JobCancelledError:
-            raise
-        except Exception as e:
-            print(f"TTS ERROR: {e}")
-            return False
+
+        total_attempts = len(voice_candidates)
+        for attempt_idx, voice_tuple in enumerate(voice_candidates, start=1):
+            tmp_mp3 = output_path.replace(".wav", ".mp3")
+            try:
+                self._raise_if_cancelled("tts_attempt")
+                # Throttle only the Edge TTS network call; visual downloads stay parallel.
+                with _TTS_SEMAPHORE:
+                    asyncio.run(_synthesize_mp3(voice_tuple, tmp_mp3))
+                if not os.path.exists(tmp_mp3) or os.path.getsize(tmp_mp3) == 0:
+                    print(f"⚠️ TTS attempt {attempt_idx}/{total_attempts} ({voice_tuple[0]}) produced empty MP3.")
+                elif _convert_to_wav(tmp_mp3):
+                    if attempt_idx > 1:
+                        print(f"✅ TTS succeeded using fallback voice {voice_tuple[0]} (attempt {attempt_idx}/{total_attempts}).")
+                    return True
+            except JobCancelledError:
+                raise
+            except Exception as e:
+                print(f"TTS ERROR (attempt {attempt_idx}/{total_attempts}, voice={voice_tuple[0]}): {e}")
+            finally:
+                if os.path.exists(tmp_mp3):
+                    try:
+                        os.remove(tmp_mp3)
+                    except OSError:
+                        pass
+
+            if os.path.exists(output_path):
+                try:
+                    os.remove(output_path)
+                except OSError:
+                    pass
+
+            if attempt_idx < total_attempts:
+                self._raise_if_cancelled("tts_retry")
+                delay = min(0.5 * (2 ** (attempt_idx - 1)), 3.0)
+                time.sleep(delay)
+        return False
 
     def qualify_visual_query(self, query):
         base = str(query or "").strip()
@@ -417,61 +567,48 @@ class BaseShortsEngine:
             return base
         return f"{terms[0]} {base}"
 
-    def fetch_visual(self, query, is_hook=False):
-        if is_hook:
-            query = self.get_hook_query()
-
-        query = self.qualify_visual_query(query)
-        # 1. Check Local Asset Pool (Fastest, 0 API calls)
+    def _pick_local_visual(self):
         niche_map = {"money": "money", "creepy_story_telling": "creepy", "healthy_foods": "health"}
         niche_prefix = niche_map.get(self.niche, self.niche)
         local_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "assets", niche_prefix))
+        if not os.path.exists(local_dir):
+            return None
 
-        if os.path.exists(local_dir):
-            videos = [f for f in os.listdir(local_dir) if f.endswith(".mp4")]
-            available = [v for v in videos if v not in self.recent_visuals]
-            if not available and videos:
-                available = videos # reset if we run out
+        videos = [f for f in os.listdir(local_dir) if f.endswith(".mp4")]
+        if not videos:
+            return None
 
-            if available:
-                selected = random.choice(available)
-                self.recent_visuals.append(selected)
-                return f"local://{os.path.join(local_dir, selected)}"
+        with self._visuals_lock:
+            available = [v for v in videos if f"local:{v}" not in self.recent_visuals]
+            if not available:
+                available = videos  # reset if we run out
+            selected = random.choice(available)
+            self.recent_visuals.append(f"local:{selected}")
+        return f"local://{os.path.join(local_dir, selected)}"
 
-        # 2. Check global Redis cache
-        cache_key = f"cache:pexels:{query.replace(' ', '_')}"
-        try:
-            cached_url = redis_client.get(cache_key)
-            if cached_url:
-                return cached_url
-        except Exception:
-            pass
+    def fetch_visual_candidates(self, query, is_hook=False):
+        if is_hook:
+            query = self.get_hook_query()
+        query = self.qualify_visual_query(query)
+        candidates = fetch_stock_video_candidates(
+            query=query,
+            redis_client=redis_client,
+            per_page=15,
+            providers=DEFAULT_PROVIDER_ORDER,
+            allow_query_fallback=True,
+        )
+        return query, candidates
 
-        # 3. Fallback to Pexels API
-        url = f"https://api.pexels.com/videos/search?query={query}&per_page=15&orientation=portrait"
-        for key in PEXELS_KEYS:
-            try:
-                r = requests.get(url, headers={"Authorization": key}, timeout=60)
-                if r.status_code == 429: continue
-                data = r.json()
-                videos = data.get("videos", [])
-                if videos:
-                    # Filter out recently used visuals by Pexels ID to strictly prevent any duplicates in a single video
-                    available = [v for v in videos if v["id"] not in self.recent_visuals]
-                    target_vid = available[0] if available else videos[0]
-                    # Target 720p files (closest to 720px width) to minimize download size and rendering time
-                    files = target_vid.get("video_files", [])
-                    best_file = min(files, key=lambda x: abs(x.get("width", 0) - 720) if x.get("width") else 9999)
-                    link = best_file["link"]
-                    self.recent_visuals.append(target_vid["id"])
+    def fetch_visual(self, query, is_hook=False):
+        # 1. Check Local Asset Pool (Fastest, 0 API calls)
+        local_url = self._pick_local_visual()
+        if local_url:
+            return local_url
 
-                    try:
-                        redis_client.setex(cache_key, 86400, link)
-                    except Exception:
-                        pass
-                    return link
-            except: continue
-        return None
+        # 2. Check Redis cache & API providers: Coverr -> Pixabay -> Pexels (temp fallback)
+        _, candidates = self.fetch_visual_candidates(query, is_hook=is_hook)
+        chosen = pick_next_candidate(candidates, self.recent_visuals, self._visuals_lock)
+        return chosen["url"] if chosen else None
 
     def get_hook_query(self):
         return "cinematic atmosphere"
@@ -489,7 +626,8 @@ class BaseShortsEngine:
         output_path = os.path.abspath(output_path)
         os.makedirs(tmp_dir, exist_ok=True)
 
-        self.recent_visuals.clear()
+        with self._visuals_lock:
+            self.recent_visuals.clear()
         segment_durations = []
         prefix = os.path.join(tmp_dir, f"v_t_{video_id}_{random.randint(0, 1000000)}")
         total_steps = len(segments)
@@ -517,38 +655,67 @@ class BaseShortsEngine:
             })
 
         def fetch_and_download_visual(req, idx):
-            # Fetch URL (could be local:// path or https:// URL)
-            url = self.fetch_visual(req["keyword"], is_hook=req["is_hook"])
-            req["url"] = url
             path = f"{prefix}_v_{idx}.mp4"
-            if url:
+            # 1. Local asset pool first
+            local_url = self._pick_local_visual()
+            if local_url and local_url.startswith("local://"):
                 try:
-                    if url.startswith("local://"):
-                        local_path = url.replace("local://", "")
-                        import shutil
-                        shutil.copy2(local_path, path)
-                        req["file_path"] = path
-                        return idx, True
-                    r = requests.get(url, timeout=120, stream=True)
-                    with open(path, 'wb') as f:
-                        for chunk in r.iter_content(chunk_size=1024 * 1024):
-                            if chunk:
-                                f.write(chunk)
-                                self._raise_if_cancelled("fetch_visual")
+                    local_path = local_url.replace("local://", "")
+                    shutil.copy2(local_path, path)
+                    req["url"] = local_url
                     req["file_path"] = path
                     return idx, True
+                except Exception as copy_err:
+                    print(f"⚠️ [Visual] Failed to copy local asset {local_url}: {copy_err}")
+
+            # 2. Fetch candidates across Coverr -> Pixabay -> Pexels with validation & fallback retry
+            qualified_query, candidates = self.fetch_visual_candidates(req["keyword"], is_hook=req["is_hook"])
+            attempted = set()
+            max_download_attempts = 5
+            attempts = 0
+            while attempts < max_download_attempts:
+                cand = pick_next_candidate(candidates, self.recent_visuals, self._visuals_lock, attempted_ids=attempted)
+                if not cand:
+                    break
+                attempts += 1
+                url = cand["url"]
+                provider = cand.get("provider", "unknown")
+                cid = cand.get("id", "unknown")
+                try:
+                    ok, reason = download_video_file(
+                        url,
+                        path,
+                        timeout=120,
+                        cancel_check=lambda: self._raise_if_cancelled("fetch_visual"),
+                    )
+                    if ok:
+                        req["url"] = url
+                        req["provider"] = provider
+                        req["visual_id"] = cid
+                        req["file_path"] = path
+                        return idx, True
+                    print(f"⚠️ [Visual] Rejected {cid} ({reason}). Trying next candidate...")
                 except JobCancelledError:
                     raise
-                except Exception:
-                    pass
+                except Exception as dl_err:
+                    print(f"⚠️ [Visual] Download failed for {cid}: {dl_err}")
+                    status = getattr(getattr(dl_err, "response", None), "status_code", None)
+                    if provider == "coverr" and status in (401, 403):
+                        invalidate_cached_provider(redis_client, "coverr", qualified_query)
+
+            req["url"] = None
             req["file_path"] = None
             return idx, False
 
+        tts_results = {}
         with ThreadPoolExecutor(max_workers=4) as executor:
-            tts_futures = [executor.submit(gen_voice_worker, i) for i in range(total_steps)]
+            tts_futures = {executor.submit(gen_voice_worker, i): i for i in range(total_steps)}
             vis_futures = [executor.submit(fetch_and_download_visual, req, idx) for idx, req in enumerate(visual_requests)]
-            for fut in as_completed(tts_futures + vis_futures):
-                fut.result()
+            for fut in as_completed(list(tts_futures.keys()) + vis_futures):
+                result = fut.result()
+                if fut in tts_futures:
+                    seg_idx, ok = result
+                    tts_results[seg_idx] = bool(ok)
 
         t_parallel_elapsed = time.time() - t_start_parallel
         # Store same time for both since they ran together
@@ -566,6 +733,16 @@ class BaseShortsEngine:
                 return 0.0
 
         raw_durations = [get_wav_duration(p) for p in audio_paths]
+        failed_tts = [
+            i for i in range(total_steps)
+            if not tts_results.get(i)
+            or not os.path.exists(audio_paths[i])
+            or os.path.getsize(audio_paths[i]) == 0
+            or raw_durations[i] <= 0.0
+        ]
+        if failed_tts:
+            print(f"❌ TTS failed or produced zero-duration audio for segment index(es): {failed_tts}. Aborting render.")
+            return False, []
         pause_dur = self.strategy['pacing']['pause']
 
         # Assign durations back to visual requests for preprocessing
@@ -602,7 +779,7 @@ class BaseShortsEngine:
         print("🎵 Compiling master audio track...")
         t_start_render = time.time()
         concat_audio_txt = f"{prefix}_concat_audio.txt"
-        with open(concat_audio_txt, "w") as f:
+        with open(concat_audio_txt, "w", encoding="utf-8") as f:
             for i in range(total_steps):
                 f.write(f"file '{os.path.basename(audio_paths[i])}'\n")
                 if os.path.exists(silence_path):
@@ -611,15 +788,25 @@ class BaseShortsEngine:
 
         master_tts_wav = f"{prefix}_master_tts.wav"
         FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
-        concat_res = subprocess.run([
-            FFMPEG_BIN, '-y', '-f', 'concat', '-safe', '0',
-            '-i', os.path.basename(concat_audio_txt), '-c', 'copy',
-            os.path.basename(master_tts_wav)
-        ], cwd=tmp_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
+        try:
+            concat_res = subprocess.run([
+                FFMPEG_BIN, '-y', '-f', 'concat', '-safe', '0',
+                '-i', os.path.basename(concat_audio_txt), '-c', 'copy',
+                os.path.basename(master_tts_wav)
+            ], cwd=tmp_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=AUDIO_CONCAT_TIMEOUT_SECONDS)
+            if concat_res.returncode != 0:
+                print("❌ FFMPEG AUDIO CONCAT ERROR:")
+                print(concat_res.stderr.decode('utf-8', errors='ignore'))
+        except subprocess.TimeoutExpired:
+            print(f"❌ FFMPEG AUDIO CONCAT TIMEOUT after {AUDIO_CONCAT_TIMEOUT_SECONDS}s")
+            if os.path.exists(master_tts_wav):
+                try:
+                    os.remove(master_tts_wav)
+                except OSError:
+                    pass
+            return False, []
 
-        if concat_res.returncode != 0:
-            print("❌ FFMPEG AUDIO CONCAT ERROR:")
-            print(concat_res.stderr.decode('utf-8', errors='ignore'))
+        self._raise_if_cancelled("post_audio_concat")
 
         # Mix background music
         master_mixed_wav = f"{prefix}_master_mixed.wav"
@@ -630,15 +817,24 @@ class BaseShortsEngine:
 
         tts_wav_ok = os.path.exists(master_tts_wav) and os.path.getsize(master_tts_wav) > 0
         if tts_wav_ok and os.path.exists(full_bg_path):
-            mix_res = subprocess.run([
-                FFMPEG_BIN, '-y', '-i', os.path.basename(master_tts_wav),
-                '-stream_loop', '-1', '-i', full_bg_path,
-                '-filter_complex', '[1:a]volume=0.08[bg];[0:a][bg]amix=inputs=2:duration=first[a]',
-                '-map', '[a]', os.path.basename(master_mixed_wav)
-            ], cwd=tmp_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
-            if mix_res.returncode != 0:
-                print("⚠️  BG music mixing failed, using TTS-only audio.")
-                print(mix_res.stderr.decode('utf-8', errors='ignore'))
+            try:
+                mix_res = subprocess.run([
+                    FFMPEG_BIN, '-y', '-i', os.path.basename(master_tts_wav),
+                    '-stream_loop', '-1', '-i', full_bg_path,
+                    '-filter_complex', '[1:a]volume=0.08[bg];[0:a][bg]amix=inputs=2:duration=first[a]',
+                    '-map', '[a]', os.path.basename(master_mixed_wav)
+                ], cwd=tmp_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=AUDIO_MIX_TIMEOUT_SECONDS)
+                if mix_res.returncode != 0:
+                    print("⚠️  BG music mixing failed, using TTS-only audio.")
+                    print(mix_res.stderr.decode('utf-8', errors='ignore'))
+                    shutil.copy(master_tts_wav, master_mixed_wav)
+            except subprocess.TimeoutExpired:
+                print(f"⚠️  BG music mixing timed out after {AUDIO_MIX_TIMEOUT_SECONDS}s, using TTS-only audio.")
+                if os.path.exists(master_mixed_wav):
+                    try:
+                        os.remove(master_mixed_wav)
+                    except OSError:
+                        pass
                 shutil.copy(master_tts_wav, master_mixed_wav)
         elif tts_wav_ok:
             shutil.copy(master_tts_wav, master_mixed_wav)
@@ -649,6 +845,8 @@ class BaseShortsEngine:
             print("❌ master_mixed_wav not created. Aborting render.")
             return False, []
 
+        self._raise_if_cancelled("post_audio_mix")
+
         # 8. Preprocess each visual clip in parallel (Crop & Resize to 720x1280 at 24fps)
         print("⚡ Preprocessing visual clips at 720p safe-zone...")
         prepped_clips = [f"{prefix}_prep_{idx}.mp4" for idx in range(len(visual_requests))]
@@ -657,31 +855,51 @@ class BaseShortsEngine:
             self._raise_if_cancelled("preprocess_clip")
             req = visual_requests[idx]
             out_clip = prepped_clips[idx]
+            out_clip_path = os.path.join(tmp_dir, os.path.basename(out_clip))
             in_file = req["file_path"]
             dur = req["duration"]
 
             FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
             if in_file and os.path.exists(in_file):
-                res = subprocess.run([
-                    FFMPEG_BIN, '-y', '-stream_loop', '-1', '-i', os.path.basename(in_file),
-                    '-t', f"{dur:.3f}",
-                    '-vf', "scale='iw*max(720/iw,1280/ih)':'ih*max(720/iw,1280/ih)',crop=720:1280:(in_w-720)/2:(in_h-1280)/2,fps=24,setsar=1",
-                    '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-crf', '28', '-pix_fmt', 'yuv420p', '-an',
-                    os.path.basename(out_clip)
-                ], cwd=tmp_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=240)
+                try:
+                    res = subprocess.run([
+                        FFMPEG_BIN, '-y', '-stream_loop', '-1', '-i', os.path.basename(in_file),
+                        '-t', f"{dur:.3f}",
+                        '-vf', "scale='iw*max(720/iw,1280/ih)':'ih*max(720/iw,1280/ih)',crop=720:1280:(in_w-720)/2:(in_h-1280)/2,fps=24,setsar=1",
+                        '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-crf', '28', '-pix_fmt', 'yuv420p', '-an',
+                        os.path.basename(out_clip)
+                    ], cwd=tmp_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=CLIP_PREPROCESS_TIMEOUT_SECONDS)
 
-                if res.returncode != 0 or not os.path.exists(os.path.join(tmp_dir, os.path.basename(out_clip))):
-                    print("⚠️ FFMPEG PREPROCESS ERROR (Real Clip):")
-                    print(res.stderr.decode('utf-8', errors='ignore'))
+                    if res.returncode != 0 or not os.path.exists(out_clip_path):
+                        print("⚠️ FFMPEG PREPROCESS ERROR (Real Clip):")
+                        print(res.stderr.decode('utf-8', errors='ignore'))
+                        in_file = None
+                except subprocess.TimeoutExpired:
+                    print(f"⚠️ FFMPEG PREPROCESS TIMEOUT after {CLIP_PREPROCESS_TIMEOUT_SECONDS}s (Real Clip {idx})")
+                    if os.path.exists(out_clip_path):
+                        try:
+                            os.remove(out_clip_path)
+                        except OSError:
+                            pass
+                    self._raise_if_cancelled("preprocess_clip_timeout")
                     in_file = None
 
             if not in_file or not os.path.exists(in_file):
-                fb_res = subprocess.run([
-                    FFMPEG_BIN, '-y', '-f', 'lavfi', '-i', f'color=c=black:s=720x1280:d={dur:.3f}',
-                    '-vf', 'fps=24,setsar=1',
-                    '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-crf', '28', '-pix_fmt', 'yuv420p', '-an',
-                    os.path.basename(out_clip)
-                ], cwd=tmp_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+                try:
+                    fb_res = subprocess.run([
+                        FFMPEG_BIN, '-y', '-f', 'lavfi', '-i', f'color=c=black:s=720x1280:d={dur:.3f}',
+                        '-vf', 'fps=24,setsar=1',
+                        '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-crf', '28', '-pix_fmt', 'yuv420p', '-an',
+                        os.path.basename(out_clip)
+                    ], cwd=tmp_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=FALLBACK_CLIP_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    print(f"❌ FFMPEG PREPROCESS TIMEOUT after {FALLBACK_CLIP_TIMEOUT_SECONDS}s (Fallback Clip {idx})")
+                    if os.path.exists(out_clip_path):
+                        try:
+                            os.remove(out_clip_path)
+                        except OSError:
+                            pass
+                    raise Exception("Fallback clip generation timed out")
 
                 if fb_res.returncode != 0:
                     print("❌ FFMPEG PREPROCESS ERROR (Fallback Clip):")
@@ -697,7 +915,7 @@ class BaseShortsEngine:
 
         # 9. Write video concat list & Validate
         concat_video_txt = f"{prefix}_concat_video.txt"
-        with open(concat_video_txt, "w") as f:
+        with open(concat_video_txt, "w", encoding="utf-8") as f:
             for clip in prepped_clips:
                 clip_path = os.path.join(tmp_dir, os.path.basename(clip))
                 if not os.path.exists(clip_path) or os.path.getsize(clip_path) == 0:
@@ -708,12 +926,33 @@ class BaseShortsEngine:
         subs_ass = f"{prefix}_subs.ass"
         current_time = 0.0
 
-        def s_to_ass_time(seconds):
-            h = int(seconds // 3600)
-            m = int((seconds % 3600) // 60)
-            s = seconds % 60
-            cs = int((s - int(s)) * 100)
-            return f"{h}:{m:02d}:{int(s):02d}.{cs:02d}"
+        def cs_to_ass_time(total_cs):
+            total_cs = max(0, int(total_cs))
+            h, rem = divmod(total_cs, 360000)
+            m, rem = divmod(rem, 6000)
+            s, cs = divmod(rem, 100)
+            return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+        def escape_ass_text(text):
+            return text.replace("{", "(").replace("}", ")")
+
+        def allocate_chunk_centiseconds(chunks_list, total_cs):
+            """Distribute total_cs across chunks (>= 1 cs each, exact sum == total_cs)."""
+            n = len(chunks_list)
+            base = [1] * n
+            remaining = total_cs - n
+            if remaining <= 0:
+                return base
+            weights = [len(c) for c in chunks_list]
+            weight_sum = sum(weights) or n
+            raw_shares = [(remaining * w) / weight_sum for w in weights]
+            extras = [int(share) for share in raw_shares]
+            leftover = remaining - sum(extras)
+            if leftover > 0:
+                order = sorted(range(n), key=lambda idx: raw_shares[idx] - extras[idx], reverse=True)
+                for idx in order[:leftover]:
+                    extras[idx] += 1
+            return [base[idx] + extras[idx] for idx in range(n)]
 
         niche_colors = {
             "money": "00FFFF",
@@ -743,19 +982,40 @@ class BaseShortsEngine:
 
                 # Split this segment's text into small chunks of 3 words (dynamic/modern look)
                 words = s["text"].upper().split()
-                chunks = []
-                chunk_size = 3
-                for idx in range(0, len(words), chunk_size):
-                    chunks.append(" ".join(words[idx:idx+chunk_size]))
+                chunks = [
+                    " ".join(words[idx:idx + 3])
+                    for idx in range(0, len(words), 3)
+                ]
 
-                total_chars = sum(len(c) for c in chunks) or 1
                 segment_start = current_time
-                for chunk in chunks:
-                    chunk_dur = (len(chunk) / total_chars) * dur
-                    start_str = s_to_ass_time(current_time)
-                    end_str = s_to_ass_time(current_time + chunk_dur)
-                    f.write(f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{chunk}\n")
-                    current_time += chunk_dur
+                seg_start_cs = int(round(segment_start * 100))
+                seg_end_cs = int(round((segment_start + dur) * 100))
+                seg_dur_cs = max(0, seg_end_cs - seg_start_cs)
+
+                if chunks:
+                    if seg_dur_cs >= len(chunks):
+                        durations_cs = allocate_chunk_centiseconds(chunks, seg_dur_cs)
+                        cursor_cs = seg_start_cs
+                        for chunk, dur_cs in zip(chunks, durations_cs):
+                            start_cs = cursor_cs
+                            end_cs = cursor_cs + dur_cs
+                            cursor_cs = end_cs
+                            safe_chunk = escape_ass_text(chunk)
+                            f.write(
+                                f"Dialogue: 0,{cs_to_ass_time(start_cs)},{cs_to_ass_time(end_cs)},"
+                                f"Default,,0,0,0,,{safe_chunk}\n"
+                            )
+                    elif seg_dur_cs >= 1:
+                        merged_chunk = escape_ass_text(" ".join(chunks))
+                        f.write(
+                            f"Dialogue: 0,{cs_to_ass_time(seg_start_cs)},{cs_to_ass_time(seg_end_cs)},"
+                            f"Default,,0,0,0,,{merged_chunk}\n"
+                        )
+                    else:
+                        print(
+                            f"⚠️ Subtitle segment {i} duration rounds to 0 cs ({dur:.4f}s); "
+                            f"skipping to stay within segment boundary."
+                        )
 
                 current_time = segment_start + dur + pause_dur
                 segment_durations.append(dur + pause_dur)
@@ -776,19 +1036,31 @@ class BaseShortsEngine:
             print("🔖 Applying FREE TRIAL watermark overlay (via ASS subtitles)...")
 
         FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
-        res = subprocess.run([
-            FFMPEG_BIN, '-y', '-f', 'concat', '-safe', '0',
-            '-i', os.path.basename(concat_video_txt),
-            '-i', os.path.basename(master_mixed_wav),
-            '-vf', vf_filter,
-            '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-crf', '28', '-c:a', 'aac', '-shortest',
-            os.path.abspath(output_path)
-        ], cwd=tmp_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600)
+        abs_output_path = os.path.abspath(output_path)
+        try:
+            res = subprocess.run([
+                FFMPEG_BIN, '-y', '-f', 'concat', '-safe', '0',
+                '-i', os.path.basename(concat_video_txt),
+                '-i', os.path.basename(master_mixed_wav),
+                '-vf', vf_filter,
+                '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-crf', '28', '-c:a', 'aac', '-shortest',
+                abs_output_path
+            ], cwd=tmp_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=FINAL_RENDER_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            print(f"❌ FFMPEG FINAL RENDER TIMEOUT after {FINAL_RENDER_TIMEOUT_SECONDS}s")
+            if os.path.exists(abs_output_path):
+                try:
+                    os.remove(abs_output_path)
+                except OSError:
+                    pass
+            return False, []
 
         if res.returncode != 0:
             print("❌ FFMPEG CONCAT ERROR:")
             print(res.stderr.decode('utf-8', errors='ignore'))
             return False, []
+
+        self._raise_if_cancelled("post_render")
 
         print("✅ LightSpeed Rendering Complete!")
 
@@ -901,7 +1173,7 @@ class BaseShortsEngine:
             if self.extra_languages: self.add_extra_audio_tracks(vdir, data["segments"], self.extra_languages, v_tmp, durations)
 
             # Save metadata file
-            with open(os.path.join(vdir, f"metadata_{idx}.txt"), "w") as f:
+            with open(os.path.join(vdir, f"metadata_{idx}.txt"), "w", encoding="utf-8") as f:
                 f.write(f"Title: {title}\n\n")
                 f.write(f"Description:\n{description}\n")
             return "success"
@@ -929,8 +1201,8 @@ class BaseShortsEngine:
         }
         niche_prefix = niche_map.get(self.niche, self.niche)
         timestamp = datetime.now().strftime("%d-%m_%H-%M-%S")
-        niche_dir = os.path.abspath(f"{self.output_base}/{niche_prefix}_{timestamp}")
-        tmp_dir = os.path.abspath(f"{self.output_base}/tmp_{job_id}")
+        niche_dir = os.path.abspath(os.path.join(self.output_base, f"{niche_prefix}_{timestamp}"))
+        tmp_dir = os.path.abspath(os.path.join(self.output_base, f"tmp_{job_id}"))
         os.makedirs(niche_dir, exist_ok=True); os.makedirs(tmp_dir, exist_ok=True)
 
         t_start_script = time.time()
@@ -982,8 +1254,9 @@ class BaseShortsEngine:
                     print(f"❌ [Storage] {err_msg}")
                     _log_event("storage_mp4_missing", job_id=job_id, error=err_msg)
                     try:
-                        supabase.table("jobs").update({"status": "failed", "error": err_msg, "progress": 0}).eq("id", job_id).execute()
-                        redis_client.hset(f"job:{job_id}", mapping={"status": "error", "error": err_msg})
+                        supabase.table("jobs").update({"status": "failed", "error": err_msg, "progress": 0}).eq("id", job_id).eq("status", "processing").execute()
+                        if not self._is_cancelled():
+                            redis_client.hset(f"job:{job_id}", mapping={"status": "error", "error": err_msg})
                     except Exception as update_err:
                         print(f"⚠️ [Storage] Failed to persist MP4 missing error: {update_err}")
                     raise Exception(err_msg)
@@ -1001,29 +1274,16 @@ class BaseShortsEngine:
                     print(f"⚠️ [Storage] MP4 upload failed: {storage_err}")
                     _log_event("storage_upload_failed", job_id=job_id, error=str(storage_err))
                     try:
-                        supabase.table("jobs").update({"status": "failed", "error": "Failed to upload MP4 to cloud storage. Check backend credentials.", "progress": 0}).eq("id", job_id).execute()
-                        redis_client.hset(f"job:{job_id}", mapping={"status": "error", "error": "Failed to upload MP4 to cloud storage."})
+                        supabase.table("jobs").update({"status": "failed", "error": "Failed to upload MP4 to cloud storage. Check backend credentials.", "progress": 0}).eq("id", job_id).eq("status", "processing").execute()
+                        if not self._is_cancelled():
+                            redis_client.hset(f"job:{job_id}", mapping={"status": "error", "error": "Failed to upload MP4 to cloud storage."})
                     except Exception as update_err:
                         print(f"⚠️ [Storage] Failed to persist MP4 upload error: {update_err}")
                     return
                 t_upload = time.time() - t_start_upload
                 self._raise_if_cancelled("post_upload")
-                try:
-                    supabase.table("jobs").update(
-                        {
-                            "status": "done",
-                            "progress": 100,
-                            "zip_url": s3_key,
-                            "youtube_status": "ready_for_approval",
-                            "youtube_ready_at": datetime.utcnow().isoformat(),
-                            "youtube_error": None,
-                        }
-                    ).eq("id", job_id).execute()
-                except Exception as update_err:
-                    _log_event("youtube_status_update_failed", job_id=job_id, error=str(update_err))
-                    supabase.table("jobs").update(
-                        {"status": "done", "progress": 100, "zip_url": s3_key}
-                    ).eq("id", job_id).execute()
+                if not self._mark_job_done_if_processing(job_id, s3_key):
+                    raise JobCancelledError("Job stopped because it is no longer in processing state")
             print("\n" + "="*50)
             print("⏱️  PIPELINE PERFORMANCE METRICS")
             print(f"Script gen: {getattr(self, '_timing_script', 0.0):.2f} sec")
@@ -1039,7 +1299,7 @@ class BaseShortsEngine:
             if job_id:
                 supabase.table("jobs").update(
                     {"status": "failed", "progress": 0}
-                ).eq("id", job_id).execute()
+                ).eq("id", job_id).eq("status", "processing").execute()
 
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
