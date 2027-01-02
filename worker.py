@@ -17,15 +17,24 @@ import urllib.request
 from urllib.parse import unquote
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from dotenv import load_dotenv
-from engines import ShortsProductionEngine, supabase, JobCancelledError
 
 load_dotenv()
-from redis_manager import get_redis_client
-redis_client = get_redis_client()
 
-if not redis_client:
-    print("❌ All Redis URLs failed. Worker cannot start.")
-    exit(1)
+_QUEUE_BACKEND = (os.getenv("JOB_QUEUE_BACKEND") or "sqlite").strip().lower()
+if _QUEUE_BACKEND == "redis":
+    from engines import ShortsProductionEngine, supabase, JobCancelledError
+    from redis_manager import get_redis_client
+    redis_client = get_redis_client()
+    if not redis_client:
+        print("❌ All Redis URLs failed. Worker cannot start.")
+        exit(1)
+else:
+    # Local SQLite mode: keep legacy Redis/Supabase/Groq clients lazy & uninitialized.
+    ShortsProductionEngine = None
+    supabase = None
+    JobCancelledError = None
+    redis_client = None
+
 WORKER_HEARTBEAT_INTERVAL = int(os.getenv("WORKER_HEARTBEAT_INTERVAL_SECONDS", "15"))
 WORKER_TTL_SECONDS = int(os.getenv("WORKER_TTL_SECONDS", "180"))
 
@@ -1075,5 +1084,22 @@ def main():
             print(f"⚠️ Unexpected Error in worker loop: {general_err}")
             time.sleep(2)
 
+def run_local_sqlite_worker():
+    """Run the durable local SQLite queue worker with connected video engines."""
+    from backend.config import settings
+    from backend.db import init_db
+    from backend.engine_adapter import create_engine_job_processor
+    from backend.worker_runner import LocalJobWorker
+
+    init_db()
+    processor = create_engine_job_processor()
+    print("🚀 Hubive Local SQLite Worker Started!")
+    print(f"⚙️  Config: {json.dumps(settings.safe_summary(), ensure_ascii=True)}")
+    LocalJobWorker(processor=processor).run_forever()
+
+
 if __name__ == "__main__":
-    main()
+    if _QUEUE_BACKEND == "redis":
+        main()
+    else:
+        run_local_sqlite_worker()

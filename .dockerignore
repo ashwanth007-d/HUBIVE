@@ -16,16 +16,29 @@ env/
 # Local data and output assets
 output/
 exports/
+backups/
+video_backups/
 *.mp4
 *.wav
 *.mp3
+!audio_sample/*.mp3
 *.zip
+*.log
 
-# Frontend web app files (not needed for Lambda backend)
+# Local SQLite database files
+*.db
+*.db-wal
+*.db-shm
+hubive_local.db*
+
+# Frontend web app files (not needed for backend container)
 frontend/
 node_modules/
 
-# Local configuration
+# Local configuration & secrets
 .env
+.env.*
+!.env.example
+*.local
 samconfig.toml
 .aws-sam/

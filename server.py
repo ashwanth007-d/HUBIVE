@@ -91,14 +91,18 @@ from redis_manager import get_redis_client
 WORKER_HEARTBEAT_STALE_SECONDS = int(os.getenv("WORKER_HEARTBEAT_STALE_SECONDS", "900"))
 WORKER_LAMBDA_NAME = os.getenv("WORKER_LAMBDA_NAME", "").strip()
 
-redis_client = get_redis_client()
+_JOB_QUEUE_BACKEND = os.getenv(
+    "JOB_QUEUE_BACKEND",
+    "redis" if os.getenv("AWS_LAMBDA_FUNCTION_NAME") else "sqlite",
+).strip().lower()
+redis_client = get_redis_client() if _JOB_QUEUE_BACKEND == "redis" else None
 if redis_client and hasattr(redis_client, "client") and redis_client.client:
     try:
         redis_client.config_set("maxmemory-policy", "volatile-lru")
     except Exception:
         pass
 
-if not redis_client:
+if _JOB_QUEUE_BACKEND == "redis" and not redis_client:
     print("⚠️  Redis disabled. Queue and caching features unavailable.")
 MAX_QUEUE_SIZE = 50
 
@@ -2468,8 +2472,13 @@ async def delete_template(niche: str, admin=Depends(get_admin_user)):
     _write_templates([t for t in templates if t["niche"] != niche])
     return {"message": f"Template '{niche}' deleted"}
 
-from mangum import Mangum  # noqa: E402
-handler = Mangum(app)
+if _JOB_QUEUE_BACKEND != "redis":
+    # Local SQLite mode: serve the Phase 8 FastAPI app without Redis/Supabase/Mangum.
+    from backend.local_app import app  # noqa: E402, F811
+    handler = None
+else:
+    from mangum import Mangum  # noqa: E402
+    handler = Mangum(app)
 
 if __name__ == "__main__":
     import uvicorn

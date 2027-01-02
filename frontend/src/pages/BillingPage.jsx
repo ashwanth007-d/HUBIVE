@@ -46,18 +46,21 @@ function formatBillingDate(value) {
 
 export default function BillingPage() {
   const {
-    session, billingPlans, billingCurrentPlan, billingLoading,
+    session, billingPlans, billingCurrentPlan, billingLoading, razorpayConfigured,
     setBillingCurrentPlan, loadBilling, isAdmin, freeTrial,
     detectedCurrency,
   } = useOutletContext()
 
+  const paymentsAvailable = Boolean(razorpayConfigured)
   const isUSD = detectedCurrency === 'USD'
   const navigate = useNavigate()
 
   const [payingPlanId, setPayingPlanId] = useState('')
   const [statusMsg, setStatusMsg] = useState(null)
 
-  useEffect(() => { loadRazorpayScript() }, [])
+  useEffect(() => {
+    if (paymentsAvailable) loadRazorpayScript()
+  }, [paymentsAvailable])
 
   const authHeaders = () => ({ Authorization: `Bearer ${session?.access_token}` })
   const currentPlanId = billingCurrentPlan?.plan_id || 'free'
@@ -74,6 +77,10 @@ export default function BillingPage() {
 
   // ── Razorpay checkout ──────────────────────────────────────────────
   const handlePayPlan = async (plan) => {
+    if (!paymentsAvailable) {
+      setStatusMsg({ type: 'error', text: 'Online payments are currently unavailable. Please contact support or an administrator.' })
+      return
+    }
     setStatusMsg(null)
     setPayingPlanId(plan.id)
 
@@ -232,10 +239,12 @@ export default function BillingPage() {
         {/* CTA */}
         <button
           onClick={() => handlePayPlan(plan)}
-          disabled={isCurrent || !!payingPlanId}
+          disabled={isCurrent || !!payingPlanId || !paymentsAvailable}
           className={`mt-5 w-full py-3 rounded-2xl text-sm font-semibold transition-all flex items-center justify-center gap-2 ${
             isCurrent
               ? 'bg-purple-600/20 border border-purple-500/30 text-white cursor-default'
+              : !paymentsAvailable
+              ? 'bg-white/10 border border-white/15 text-gray-400 cursor-not-allowed'
               : isPopular
               ? 'bg-purple-600 text-white hover:bg-purple-700 shadow-[0_4px_14px_rgba(124,58,237,0.4)] disabled:opacity-50 disabled:cursor-not-allowed'
               : 'bg-white text-black hover:bg-gray-100 disabled:opacity-50 disabled:cursor-not-allowed'
@@ -245,6 +254,8 @@ export default function BillingPage() {
             ? <><Loader2 className="w-4 h-4 animate-spin" /> Opening…</>
             : isCurrent
             ? 'Current Plan'
+            : !paymentsAvailable
+            ? 'Payments Unavailable'
             : `Pay ${plan.price_label}`
           }
         </button>
@@ -324,6 +335,19 @@ export default function BillingPage() {
           </div>
         </div>
       </section>
+
+      {/* Payment gateway availability notice */}
+      {!paymentsAvailable && (
+        <div className="flex items-start gap-3 rounded-2xl border border-amber-500/25 bg-amber-500/10 px-5 py-4 text-sm text-amber-200">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+          <div>
+            <p className="font-semibold text-amber-100">Online payments are currently unavailable</p>
+            <p className="text-xs text-amber-200/80 mt-1">
+              Paid checkout is disabled while the payment gateway is not configured. Your free trial and existing plan remain active, and administrators can assign plans manually.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Status toast */}
       {statusMsg && (

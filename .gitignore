@@ -1,5 +1,9 @@
 # Environment Variables
+
 .env
+.env.*
+!.env.example
+
 
 
 # Dependencies
@@ -43,3 +47,9 @@ Thumbs.db
 frontend/dist/
 frontend/dist-ssr/
 *.local
+
+# Local SQLite database
+*.db
+*.db-wal
+*.db-shm
+hubive_local.db*

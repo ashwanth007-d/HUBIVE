@@ -19,6 +19,7 @@ import re
 import threading
 from collections import deque
 from typing import Callable, Iterable, Optional
+from urllib.parse import urlsplit
 
 import requests
 
@@ -435,6 +436,33 @@ def fetch_provider_candidates(
     return candidates
 
 
+def canonicalize_video_url(url: str) -> str:
+    """Return a stable canonical URL without signed query tokens or fragments."""
+    raw = str(url or "").strip()
+    if not raw or not raw.startswith(("http://", "https://")):
+        return ""
+    try:
+        parts = urlsplit(raw)
+        path = parts.path.rstrip("/")
+        return f"{parts.scheme.lower()}://{parts.netloc.lower()}{path}"
+    except Exception:
+        return raw.split("?", 1)[0].split("#", 1)[0].rstrip("/").lower()
+
+
+def candidate_dedupe_keys(cand: dict) -> set[str]:
+    """Return stable per-video deduplication keys (asset ID + canonical URL)."""
+    keys: set[str] = set()
+    if not isinstance(cand, dict):
+        return keys
+    cid = str(cand.get("id") or "").strip().lower()
+    if cid:
+        keys.add(f"id:{cid}")
+    canon = canonicalize_video_url(cand.get("url", ""))
+    if canon:
+        keys.add(f"url:{canon}")
+    return keys
+
+
 def fetch_stock_video_candidates(
     query: str,
     redis_client=None,
@@ -442,15 +470,24 @@ def fetch_stock_video_candidates(
     providers: Iterable[str] = DEFAULT_PROVIDER_ORDER,
     allow_query_fallback: bool = True,
     use_cache: bool = True,
+    exclude_keys: Optional[set[str]] = None,
 ) -> list[dict]:
-    """Fetch normalized stock candidates across providers in priority order."""
+    """Fetch normalized stock candidates across providers in priority order.
+
+    Deduplicates returned candidates by both asset ID and canonical URL while
+    leaving the underlying cache entries untouched. When `exclude_keys` is
+    provided and the first query variant only returns already-used assets,
+    broader fallback query variants are also checked to find fresh footage.
+    """
     queries = build_query_variants(query) if allow_query_fallback else [_normalize_query(query)]
     queries = [q for q in queries if q]
     if not queries:
         return []
 
+    excluded = {str(k).strip().lower() for k in (exclude_keys or set()) if k}
     combined: list[dict] = []
-    seen_ids: set[str] = set()
+    seen_keys: set[str] = set()
+    has_fresh = False
 
     for q in queries:
         for provider in providers:
@@ -462,11 +499,14 @@ def fetch_stock_video_candidates(
                 use_cache=use_cache,
             )
             for c in cands:
-                cid = c.get("id")
-                if cid and cid not in seen_ids:
-                    seen_ids.add(cid)
-                    combined.append(c)
-        if combined:
+                keys = candidate_dedupe_keys(c)
+                if not keys or (keys & seen_keys):
+                    continue
+                seen_keys.update(keys)
+                combined.append(c)
+                if not excluded or not (keys & excluded):
+                    has_fresh = True
+        if has_fresh:
             break
 
     return combined
@@ -477,28 +517,42 @@ def pick_next_candidate(
     recent_visuals: deque,
     visuals_lock: Optional[threading.Lock] = None,
     attempted_ids: Optional[set[str]] = None,
+    used_keys: Optional[set[str]] = None,
 ) -> Optional[dict]:
-    """Thread-safely choose and reserve the next unused candidate."""
+    """Thread-safely choose and reserve the next unused candidate.
+
+    Uses both `recent_visuals` (legacy deque) and optional unbounded per-video
+    `used_keys` (stable asset IDs + canonical URLs). Falls back to reuse only
+    when no unused alternative remains among `candidates`.
+    """
     attempted = attempted_ids if attempted_ids is not None else set()
 
+    def _reserve(cand: dict, cid: str, keys: set[str]) -> dict:
+        recent_visuals.append(cid)
+        attempted.add(cid)
+        if used_keys is not None:
+            used_keys.update(keys)
+        return cand
+
     def _select() -> Optional[dict]:
-        # First pass: strictly unused across both this segment's attempts and recent_visuals.
+        # First pass: strictly unused across segment attempts, recent_visuals, and per-video used_keys.
         for cand in candidates:
             cid = cand.get("id")
             if not cid or cid in attempted:
                 continue
-            if cid not in recent_visuals:
-                recent_visuals.append(cid)
-                attempted.add(cid)
-                return cand
-        # Second pass: allow reuse from recent_visuals only if not yet attempted for this segment.
+            keys = candidate_dedupe_keys(cand)
+            if cid in recent_visuals:
+                continue
+            if used_keys is not None and (keys & used_keys):
+                continue
+            return _reserve(cand, cid, keys)
+        # Second pass: allow reuse only if not yet attempted for this segment.
         for cand in candidates:
             cid = cand.get("id")
             if not cid or cid in attempted:
                 continue
-            recent_visuals.append(cid)
-            attempted.add(cid)
-            return cand
+            keys = candidate_dedupe_keys(cand)
+            return _reserve(cand, cid, keys)
         return None
 
     if visuals_lock is not None:

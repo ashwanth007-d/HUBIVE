@@ -724,7 +724,7 @@ export default function AdminDashboard() {
               setGenTitle(d.title || ''); setGenDescription(d.description || '');
               setGenStatus('complete')
               setGenStep(4)
-              currentStatusRef.current = 'complete'; genJobIdRef.current = null
+              genJobIdRef.current = null
               lastCompletedJobIdRef.current = jobId
               // openApprovalPrompt(jobId) // YouTube OAuth disabled
               fetchData(true)
@@ -748,7 +748,7 @@ export default function AdminDashboard() {
             setGenError('Lost connection while checking job status. Please retry or refresh.')
             setGenStatus('error')
             setGenStep(4)
-            currentStatusRef.current = 'error'; genJobIdRef.current = null
+            genJobIdRef.current = null
           }
         }
       }, 6000)

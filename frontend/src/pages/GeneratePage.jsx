@@ -27,7 +27,7 @@ const Niches = [
   { id: 'money', title: 'Money & Wealth', desc: 'Finance hacks, wealth engineering, and the millionare mindset.', icon: Wallet },
   { id: 'healthy_foods', title: 'Healthy Foods', desc: 'Nutrition alchemy, longevity recipes, and wellness transformations.', icon: Leaf },
   { id: 'creepy_story_telling', title: 'Creepy Stories', desc: 'Urban legends, deep-web mysteries, and psychological horror.', icon: Ghost },
-  // { id: 'custom', title: 'Custom', desc: 'Generate a video based on your exact ideas and prompt.', icon: Sparkles },
+  { id: 'custom', title: 'General Shorts', desc: 'Generate a video based on your exact ideas and prompt.', icon: Sparkles },
 ]
 
 const Languages = [

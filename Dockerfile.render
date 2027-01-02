@@ -19,12 +19,23 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY server.py worker.py worker_child.py redis_manager.py cleanup.py \
+RUN groupadd --system hubive && useradd --system --gid hubive --home-dir /app --shell /usr/sbin/nologin hubive
+
+COPY --chown=hubive:hubive server.py worker.py worker_child.py redis_manager.py cleanup.py \
      pipeline.py creepy_pipeline.py health_pipeline.py money_pipeline.py \
      templates.json ./
-COPY engines/ ./engines/
-COPY audio_sample/ ./audio_sample/
+COPY --chown=hubive:hubive backend/ ./backend/
+COPY --chown=hubive:hubive engines/ ./engines/
+COPY --chown=hubive:hubive audio_sample/ ./audio_sample/
+
+RUN mkdir -p /app/output /app/backups /app/video_backups \
+    && chown -R hubive:hubive /app/output /app/backups /app/video_backups
+
+USER hubive
 
 EXPOSE 10000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import os, urllib.request; port = os.getenv('PORT', '10000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health', timeout=3)" || exit 1
 
 CMD ["sh", "-c", "exec uvicorn server:app --host 0.0.0.0 --port ${PORT:-10000}"]

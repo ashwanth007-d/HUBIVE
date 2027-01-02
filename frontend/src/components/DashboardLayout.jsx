@@ -22,6 +22,7 @@ export default function DashboardLayout() {
   const [billingPlans, setBillingPlans] = useState([])
   const [billingCurrentPlan, setBillingCurrentPlan] = useState(null)
   const [billingLoading, setBillingLoading] = useState(true)
+  const [razorpayConfigured, setRazorpayConfigured] = useState(false)
   const [detectedCurrency, setDetectedCurrency] = useState('INR')
   const [freeTrial, setFreeTrial] = useState({ trial_used: 0, trial_limit: 3, trial_remaining: 3, trial_exhausted: false, ever_purchased: false, eligible: true })
   const [dailyUsage, setDailyUsage] = useState({ used: 0, limit: 3, remaining: 3 })
@@ -41,6 +42,7 @@ export default function DashboardLayout() {
       const res = await axios.get(`${API}/api/billing/plans`, { headers: authHeaders() })
       setBillingPlans(res.data.plans || [])
       setBillingCurrentPlan(res.data.current_plan || null)
+      setRazorpayConfigured(Boolean(res.data.razorpay_configured))
       if (res.data.trial_status) setFreeTrial(res.data.trial_status)
       if (res.data.detected_currency) setDetectedCurrency(res.data.detected_currency)
     } catch {}
@@ -91,7 +93,7 @@ export default function DashboardLayout() {
     session, authHeaders, user, isAdmin,
     dailyUsage, loadDailyUsage,
     myVideos, videosLoading, videosError, loadMyVideos,
-    billingPlans, billingCurrentPlan, billingLoading,
+    billingPlans, billingCurrentPlan, billingLoading, razorpayConfigured,
     setBillingCurrentPlan, loadBilling, freeTrial,
     detectedCurrency,
   }

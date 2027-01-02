@@ -20,14 +20,12 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from groq import Groq
 from dotenv import load_dotenv
-from supabase import create_client, Client
-from supabase import create_client, Client
 
 _ROOT_ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
 load_dotenv(_ROOT_ENV_PATH)
 
+from engines.clip_quality import analyze_clip_quality
 from engines.media_providers import (
     DEFAULT_PROVIDER_ORDER,
     download_video_file,
@@ -58,21 +56,80 @@ _TTS_SEMAPHORE = threading.Semaphore(2)
 # Explicit FFmpeg subprocess timeouts (seconds)
 TTS_FFMPEG_TIMEOUT_SECONDS = 60
 AUDIO_CONCAT_TIMEOUT_SECONDS = 120
+AUDIO_LOUDNORM_TIMEOUT_SECONDS = 90
 AUDIO_MIX_TIMEOUT_SECONDS = 120
 CLIP_PREPROCESS_TIMEOUT_SECONDS = 240
 FALLBACK_CLIP_TIMEOUT_SECONDS = 60
 FINAL_RENDER_TIMEOUT_SECONDS = 600
 
+# Narration loudness targets (EBU R128 / YouTube Shorts)
+NARRATION_TARGET_LUFS = -16.0
+NARRATION_MAX_TRUE_PEAK_DB = -1.0
+NARRATION_TARGET_LRA = 11.0
+
 # Terminal job states that must stop execution and never be overwritten with "done"
 TERMINAL_JOB_STATES = frozenset({"cancelled", "error", "failed"})
 
-# Global Redis Cache (optional — disabled when REDIS_URL is not set)
-import redis
-from redis_manager import get_redis_client
-redis_client = get_redis_client()
+# Thread-local hook for Phase 7 OpenRouter usage logging & job attribution.
+_ai_context = threading.local()
 
-groq_clients = [Groq(api_key=key) for key in GROQ_KEYS]
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+def set_ai_context(job_id=None, usage_recorder=None):
+    """Attach job_id and optional usage recorder to the current thread."""
+    _ai_context.job_id = job_id
+    _ai_context.usage_recorder = usage_recorder
+
+
+def clear_ai_context():
+    _ai_context.job_id = None
+    _ai_context.usage_recorder = None
+
+
+# Legacy external clients: initialized eagerly ONLY in Redis legacy mode so local
+# SQLite execution never connects to Redis, Supabase, or Groq during import.
+_QUEUE_BACKEND = (os.getenv("JOB_QUEUE_BACKEND") or "sqlite").strip().lower()
+redis_client = None
+groq_clients = []
+supabase = None
+
+
+def get_legacy_redis_client():
+    global redis_client
+    if redis_client is None and os.getenv("REDIS_URL"):
+        try:
+            from redis_manager import get_redis_client
+            redis_client = get_redis_client()
+        except Exception as err:
+            print(f"⚠️ Legacy Redis client unavailable: {err}")
+    return redis_client
+
+
+def get_legacy_groq_clients():
+    global groq_clients
+    if not groq_clients and GROQ_KEYS:
+        try:
+            from groq import Groq
+            groq_clients = [Groq(api_key=key) for key in GROQ_KEYS]
+        except Exception as err:
+            print(f"⚠️ Legacy Groq client unavailable: {err}")
+    return groq_clients
+
+
+def get_legacy_supabase():
+    global supabase
+    if supabase is None and SUPABASE_URL and SUPABASE_KEY:
+        try:
+            from supabase import create_client
+            supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+        except Exception as err:
+            print(f"⚠️ Legacy Supabase client unavailable: {err}")
+    return supabase
+
+
+if _QUEUE_BACKEND == "redis":
+    get_legacy_redis_client()
+    get_legacy_groq_clients()
+    get_legacy_supabase()
 
 
 def _log_event(event: str, **fields):
@@ -117,8 +174,9 @@ def upload_to_s3(local_path, niche, filename, content_type="application/zip"):
     # Return the S3 key so the API layer can issue fresh presigned URLs on demand.
     return s3_key
 
-def call_groq(prompt, json_mode=True, system_message=None):
-    """Primary Generator: Groq using configurable GROQ_MODEL."""
+def _call_groq_legacy(prompt, json_mode=True, system_message=None):
+    """Legacy fallback generator: Groq using configurable GROQ_MODEL."""
+    clients = groq_clients or get_legacy_groq_clients()
     messages = []
     if system_message:
         messages.append({"role": "system", "content": system_message})
@@ -126,7 +184,7 @@ def call_groq(prompt, json_mode=True, system_message=None):
     kwargs = {"model": GROQ_MODEL, "messages": messages}
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
-    for i, client in enumerate(groq_clients):
+    for i, client in enumerate(clients):
         try:
             resp = client.chat.completions.create(**kwargs)
             return resp.choices[0].message.content
@@ -135,24 +193,80 @@ def call_groq(prompt, json_mode=True, system_message=None):
             continue
     return None
 
+
+def call_groq(prompt, json_mode=True, system_message=None, *, job_id=None, usage_recorder=None):
+    """Primary AI generator via OpenRouter, falling back to legacy Groq during migration.
+
+    Kept under the `call_groq` name for backward compatibility with all existing
+    niche engines and server callers.
+    """
+    from backend.ai_provider import OpenRouterProvider, generate_text
+
+    active_job_id = job_id if job_id is not None else getattr(_ai_context, "job_id", None)
+    active_recorder = (
+        usage_recorder if usage_recorder is not None else getattr(_ai_context, "usage_recorder", None)
+    )
+    provider = OpenRouterProvider(usage_recorder=active_recorder) if active_recorder is not None else None
+    fallback = _call_groq_legacy if (groq_clients or (_QUEUE_BACKEND == "redis" and GROQ_KEYS)) else None
+
+    return generate_text(
+        prompt,
+        json_mode=json_mode,
+        system_message=system_message,
+        job_id=active_job_id,
+        provider=provider,
+        fallback_fn=fallback,
+    )
+
+
+call_ai = call_groq
+
 class JobCancelledError(Exception):
     pass
 
 class BaseShortsEngine:
-    def __init__(self, niche, language="en", extra_languages=[], instructions=None, script_language="English", watermark=False, job_id=None):
-        self.niche = niche
+    def __init__(
+        self,
+        niche,
+        language="en",
+        extra_languages=[],
+        instructions=None,
+        script_language="English",
+        watermark=False,
+        job_id=None,
+        *,
+        cancel_check=None,
+        progress_callback=None,
+        cache_client=None,
+        duplicate_checker=None,
+        video_recorder=None,
+        video_unreserver=None,
+        ai_usage_recorder=None,
+        skip_legacy_upload=False,
+    ):
+        from backend.storage import ensure_contained_path, validate_safe_segment
+
+        self.niche = validate_safe_segment(niche)
         self.language = language.lower()
         self.extra_languages = [l.lower() for l in extra_languages if l.lower() != self.language]
         if os.getenv("AWS_LAMBDA_FUNCTION_NAME"):
-            self.output_base = f"/tmp/output/{self.niche}"
+            self.output_base = str(ensure_contained_path("/tmp/output", self.niche))
         else:
             output_root = os.getenv("HUBIVE_OUTPUT_DIR", "output").strip() or "output"
-            self.output_base = os.path.join(output_root, self.niche)
+            self.output_base = str(ensure_contained_path(output_root, self.niche))
         os.makedirs(self.output_base, exist_ok=True)
         self.instructions = instructions or {}
         self.script_language = script_language  # Full language name for LLM prompts (e.g. "Tamil", "Hindi")
         self.watermark = watermark  # If True, overlay FREE TRIAL watermark tiles on the video
         self.job_id = job_id
+        self._cancel_check = cancel_check
+        self._progress_callback = progress_callback
+        self._cache_client = cache_client
+        self._duplicate_checker = duplicate_checker
+        self._video_recorder = video_recorder
+        self._video_unreserver = video_unreserver
+        self._ai_usage_recorder = ai_usage_recorder
+        self._skip_legacy_upload = bool(skip_legacy_upload)
 
         # Asset Rotation: Avoid consecutive repeats (thread-safe across download workers)
         self.recent_visuals = deque(maxlen=15)
@@ -215,7 +329,30 @@ class BaseShortsEngine:
         except Exception:
             return None
 
+    def _report_progress(self, progress, message=None):
+        if self._progress_callback is not None:
+            try:
+                self._progress_callback(int(progress), message or "")
+            except Exception:
+                pass
+        elif self.job_id and redis_client:
+            try:
+                pipe = redis_client.pipeline()
+                pipe.hset(f"job:{self.job_id}", "progress", int(progress))
+                pipe.hincrby(f"job:{self.job_id}", "version", 1)
+                pipe.execute()
+            except Exception:
+                pass
+
+    def _get_cache_client(self):
+        return self._cache_client if self._cache_client is not None else redis_client
+
     def _is_cancelled(self):
+        if self._cancel_check is not None:
+            try:
+                return bool(self._cancel_check())
+            except Exception:
+                return False
         return self._get_redis_job_status() in TERMINAL_JOB_STATES
 
     def _raise_if_cancelled(self, stage, content_hash=None):
@@ -224,10 +361,16 @@ class BaseShortsEngine:
         status = self._get_redis_job_status() or "cancelled"
         print(f"[Cancel] Job {self.job_id} stopped during {stage} (status={status}).")
         if content_hash:
-            try:
-                supabase.table("videos").delete().eq("content_hash", content_hash).execute()
-            except Exception as cleanup_err:
-                print(f"[Cancel] Failed to cleanup reserved video row: {cleanup_err}")
+            if self._video_unreserver is not None:
+                try:
+                    self._video_unreserver(content_hash)
+                except Exception as cleanup_err:
+                    print(f"[Cancel] Failed to cleanup reserved video row: {cleanup_err}")
+            elif supabase is not None:
+                try:
+                    supabase.table("videos").delete().eq("content_hash", content_hash).execute()
+                except Exception as cleanup_err:
+                    print(f"[Cancel] Failed to cleanup reserved video row: {cleanup_err}")
         reason = self._cancel_reason() if status == "cancelled" else f"Job stopped in terminal state: {status}"
         raise JobCancelledError(reason)
 
@@ -457,6 +600,13 @@ class BaseShortsEngine:
         return " ".join("".join(cleaned_chars).split())
 
     def is_duplicate(self, content_hash):
+        if self._duplicate_checker is not None:
+            try:
+                return bool(self._duplicate_checker(content_hash))
+            except Exception:
+                return False
+        if supabase is None:
+            return False
         try:
             res = supabase.table("videos").select("id").eq("content_hash", content_hash).execute()
             if res.data: return True
@@ -586,17 +736,128 @@ class BaseShortsEngine:
             self.recent_visuals.append(f"local:{selected}")
         return f"local://{os.path.join(local_dir, selected)}"
 
-    def fetch_visual_candidates(self, query, is_hook=False):
+    def get_outro_query(self, final_text="", raw_keyword=""):
+        """Build a concise, visually strong closing-scene search query from narration."""
+        import re
+
+        niche_fallbacks = {
+            "money": "city skyline sunset success",
+            "healthy_foods": "healthy lifestyle morning sunlight",
+            "creepy_story_telling": "dark empty hallway night",
+        }
+        niche_fallback = niche_fallbacks.get(self.niche, "cinematic city lights night")
+
+        try:
+            text_clean = " ".join(str(final_text or "").split())
+            kw_clean = " ".join(str(raw_keyword or "").split())
+
+            # Extract the final narration sentence and strip generic CTA filler FIRST
+            # so phrases like "Save this!" or "Drop your favorite!" don't trigger false themes
+            sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text_clean) if s.strip()]
+            closing_sentence = sentences[-1] if sentences else text_clean
+            cta_patterns = (
+                r"\b(drop your|comment below|comment|subscribe|follow|like|share|"
+                r"favorite|favourite|hit the bell|link in bio|save this|bookmark|"
+                r"watch again|part \d+|let me know|tell me|click|tap|swipe)\b"
+            )
+            cleaned_closing = re.sub(cta_patterns, " ", closing_sentence.lower())
+            cleaned_kw = re.sub(cta_patterns, " ", kw_clean.lower())
+            combined_lower = f"{cleaned_closing} {cleaned_kw}".lower()
+
+            # Check theme intents first (most visually reliable on stock video APIs)
+            financial_terms = {
+                "money", "wealth", "invest", "investing", "investment", "profit",
+                "income", "savings", "save", "budget", "rich", "million", "lakh",
+                "crore", "dollar", "rupee", "freedom", "compound", "portfolio",
+                "cashflow", "business", "finance", "financial", "growth",
+            }
+            motivational_terms = {
+                "focus", "discipline", "habit", "habits", "mindset", "start",
+                "dream", "achieve", "journey", "future", "success", "winner",
+                "winning", "consistency", "consistent", "strong", "believe",
+                "change", "transform", "improve", "better", "level up",
+            }
+            health_terms = {
+                "healthy", "health", "sleep", "energy", "water", "nutrition",
+                "protein", "workout", "fitness", "wellness", "diet", "morning",
+                "meal", "gut", "body",
+            }
+            creepy_terms = {
+                "creepy", "horror", "scary", "ghost", "shadow", "dark", "alone",
+                "knock", "whisper", "empty", "hallway", "midnight", "watching",
+                "behind", "door", "basement",
+            }
+
+            tokens = set(re.findall(r"[a-z]+", combined_lower))
+
+            if self.niche == "creepy_story_telling" and (tokens & creepy_terms):
+                return "dark empty hallway night"
+            if tokens & health_terms and self.niche in ("healthy_foods", "custom"):
+                return "fresh healthy meal sunlight"
+            if tokens & financial_terms:
+                return "city skyline sunset success"
+            if tokens & motivational_terms:
+                return "person sunrise mountain peak"
+            if tokens & creepy_terms:
+                return "dark empty hallway night"
+
+            # Filter stopwords; keep concrete words if any remain
+            stripped = cleaned_closing
+            stopwords = {
+                "the", "and", "for", "that", "this", "with", "from", "your", "you",
+                "will", "just", "into", "about", "what", "when", "where", "which",
+                "their", "there", "them", "then", "than", "more", "most", "some",
+                "such", "very", "here", "make", "take", "know", "want", "need",
+                "have", "has", "had", "was", "were", "are", "is", "be", "been",
+                "being", "do", "does", "did", "can", "could", "should", "would",
+                "one", "two", "now", "today", "every", "always", "never", "really",
+                "right", "next", "video", "below", "tips", "tip", "ideas", "idea",
+                "it", "to", "of", "in", "on", "at", "by", "as", "an", "a", "or",
+                "if", "so", "no", "my", "our", "up", "out", "all", "get",
+            }
+            meaningful = [w for w in re.findall(r"[a-z]{3,}", stripped) if w not in stopwords]
+            if len(meaningful) >= 2:
+                return " ".join(meaningful[:3])
+
+            return niche_fallback
+        except Exception:
+            return niche_fallback
+
+    def fetch_visual_candidates(self, query, is_hook=False, is_outro=False, exclude_keys=None, final_text=""):
+        niche_outro_fallbacks = {
+            "money": "city skyline sunset success",
+            "healthy_foods": "healthy lifestyle morning sunlight",
+            "creepy_story_telling": "dark empty hallway night",
+        }
         if is_hook:
             query = self.get_hook_query()
+        elif is_outro:
+            query = self.get_outro_query(final_text=final_text, raw_keyword=query)
+
         query = self.qualify_visual_query(query)
         candidates = fetch_stock_video_candidates(
             query=query,
-            redis_client=redis_client,
+            redis_client=self._get_cache_client(),
             per_page=15,
             providers=DEFAULT_PROVIDER_ORDER,
             allow_query_fallback=True,
+            exclude_keys=exclude_keys,
         )
+        # Safe closing-scene fallback if primary concept returns no candidates
+        if is_outro and not candidates:
+            fallback_q = self.qualify_visual_query(
+                niche_outro_fallbacks.get(self.niche, "cinematic city lights night")
+            )
+            if fallback_q.lower() != query.lower():
+                candidates = fetch_stock_video_candidates(
+                    query=fallback_q,
+                    redis_client=self._get_cache_client(),
+                    per_page=15,
+                    providers=DEFAULT_PROVIDER_ORDER,
+                    allow_query_fallback=True,
+                    exclude_keys=exclude_keys,
+                )
+                return fallback_q, candidates
         return query, candidates
 
     def fetch_visual(self, query, is_hook=False):
@@ -616,6 +877,127 @@ class BaseShortsEngine:
     def get_visual_query(self, segment_text):
         text = " ".join(str(segment_text or "").split())
         return text or "cinematic atmosphere"
+    def _normalize_narration_audio(self, input_wav, output_wav, tmp_dir, ffmpeg_bin):
+        """Two-pass FFmpeg loudnorm targeting -16 LUFS / -1.0 dBTP at 44.1 kHz stereo.
+
+        Returns True when `output_wav` was created cleanly; False on any safe
+        skip/error/timeout so callers fall back to raw narration without failing.
+        """
+        import math
+        import re
+
+        in_path = os.path.join(tmp_dir, os.path.basename(input_wav)) if not os.path.isabs(input_wav) else input_wav
+        out_path = os.path.join(tmp_dir, os.path.basename(output_wav)) if not os.path.isabs(output_wav) else output_wav
+        if not os.path.exists(in_path) or os.path.getsize(in_path) == 0:
+            return False
+
+        self._raise_if_cancelled("audio_loudnorm_measure")
+        measure_filter = (
+            f"loudnorm=I={NARRATION_TARGET_LUFS}:TP={NARRATION_MAX_TRUE_PEAK_DB}"
+            f":LRA={NARRATION_TARGET_LRA}:print_format=json"
+        )
+        try:
+            m_res = subprocess.run(
+                [
+                    ffmpeg_bin, '-hide_banner', '-y',
+                    '-i', os.path.basename(in_path),
+                    '-af', measure_filter,
+                    '-f', 'null', '-',
+                ],
+                cwd=tmp_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=AUDIO_LOUDNORM_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"⚠️  Narration loudnorm measure timed out after {AUDIO_LOUDNORM_TIMEOUT_SECONDS}s; using raw audio.")
+            return False
+        except Exception as err:
+            print(f"⚠️  Narration loudnorm measure error ({err}); using raw audio.")
+            return False
+
+        if m_res.returncode != 0:
+            print("⚠️  Narration loudnorm measure failed; using raw audio.")
+            return False
+
+        stderr_text = m_res.stderr.decode('utf-8', errors='ignore')
+        match = re.search(r'\{[^{}]*"input_i"[^{}]*\}', stderr_text, re.DOTALL)
+        if not match:
+            print("⚠️  Narration loudnorm JSON not found; using raw audio.")
+            return False
+
+        try:
+            stats = json.loads(match.group(0))
+            input_i = float(stats["input_i"])
+            input_tp = float(stats["input_tp"])
+            input_lra = float(stats["input_lra"])
+            input_thresh = float(stats["input_thresh"])
+            target_offset = float(stats["target_offset"])
+        except (ValueError, KeyError, TypeError):
+            print("⚠️  Narration loudnorm stats invalid; using raw audio.")
+            return False
+
+        vals = (input_i, input_tp, input_lra, input_thresh, target_offset)
+        if not all(math.isfinite(v) for v in vals):
+            print("⚠️  Narration loudnorm stats non-finite (silence?); using raw audio.")
+            return False
+
+        # Guard against boosting near-silent noise floors or distorting invalid levels
+        if input_i < -50.0 or input_i > 0.0:
+            print(f"⚠️  Narration loudness {input_i:.1f} LUFS out of safe range [-50, 0]; skipping normalization.")
+            return False
+
+        self._raise_if_cancelled("audio_loudnorm_apply")
+        apply_filter = (
+            f"loudnorm=I={NARRATION_TARGET_LUFS}:TP={NARRATION_MAX_TRUE_PEAK_DB}"
+            f":LRA={NARRATION_TARGET_LRA}"
+            f":measured_I={input_i:.2f}:measured_TP={input_tp:.2f}"
+            f":measured_LRA={input_lra:.2f}:measured_thresh={input_thresh:.2f}"
+            f":offset={target_offset:.2f}:linear=true:print_format=summary"
+        )
+        try:
+            a_res = subprocess.run(
+                [
+                    ffmpeg_bin, '-hide_banner', '-y',
+                    '-i', os.path.basename(in_path),
+                    '-af', apply_filter,
+                    '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le',
+                    os.path.basename(out_path),
+                ],
+                cwd=tmp_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=AUDIO_LOUDNORM_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"⚠️  Narration loudnorm apply timed out after {AUDIO_LOUDNORM_TIMEOUT_SECONDS}s; using raw audio.")
+            if os.path.exists(out_path):
+                try:
+                    os.remove(out_path)
+                except OSError:
+                    pass
+            return False
+        except Exception as err:
+            print(f"⚠️  Narration loudnorm apply error ({err}); using raw audio.")
+            if os.path.exists(out_path):
+                try:
+                    os.remove(out_path)
+                except OSError:
+                    pass
+            return False
+
+        if a_res.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+            print("⚠️  Narration loudnorm apply failed; using raw audio.")
+            if os.path.exists(out_path):
+                try:
+                    os.remove(out_path)
+                except OSError:
+                    pass
+            return False
+
+        print(f"🔊 Narration normalized: {input_i:.1f} LUFS (TP {input_tp:.1f} dBTP) -> target {NARRATION_TARGET_LUFS:.1f} LUFS (max TP {NARRATION_MAX_TRUE_PEAK_DB:.1f} dBTP)")
+        return True
+
     def assemble_video(self, segments, output_path, video_id, tmp_dir):
         import wave
         import struct
@@ -628,6 +1010,8 @@ class BaseShortsEngine:
 
         with self._visuals_lock:
             self.recent_visuals.clear()
+        # Per-video unbounded set of stable asset IDs + canonical URLs (never shared across jobs/users)
+        used_asset_keys = set()
         segment_durations = []
         prefix = os.path.join(tmp_dir, f"v_t_{video_id}_{random.randint(0, 1000000)}")
         total_steps = len(segments)
@@ -651,7 +1035,9 @@ class BaseShortsEngine:
                 "segment_idx": i,
                 "sub_idx": 0,
                 "keyword": self.get_visual_query(s.get("keyword") or s.get("text")),
-                "is_hook": (i == 0)
+                "raw_text": s.get("text", ""),
+                "is_hook": (i == 0),
+                "is_outro": (i == total_steps - 1 and total_steps > 1),
             })
 
         def fetch_and_download_visual(req, idx):
@@ -661,6 +1047,9 @@ class BaseShortsEngine:
             if local_url and local_url.startswith("local://"):
                 try:
                     local_path = local_url.replace("local://", "")
+                    local_key = f"id:local:{os.path.basename(local_path).lower()}"
+                    with self._visuals_lock:
+                        used_asset_keys.add(local_key)
                     shutil.copy2(local_path, path)
                     req["url"] = local_url
                     req["file_path"] = path
@@ -669,39 +1058,94 @@ class BaseShortsEngine:
                     print(f"⚠️ [Visual] Failed to copy local asset {local_url}: {copy_err}")
 
             # 2. Fetch candidates across Coverr -> Pixabay -> Pexels with validation & fallback retry
-            qualified_query, candidates = self.fetch_visual_candidates(req["keyword"], is_hook=req["is_hook"])
+            with self._visuals_lock:
+                exclude_snapshot = set(used_asset_keys)
+            qualified_query, candidates = self.fetch_visual_candidates(
+                req["keyword"],
+                is_hook=req["is_hook"],
+                is_outro=req.get("is_outro", False),
+                exclude_keys=exclude_snapshot,
+                final_text=req.get("raw_text", ""),
+            )
             attempted = set()
             max_download_attempts = 5
+            max_quality_evaluations = 3
             attempts = 0
-            while attempts < max_download_attempts:
-                cand = pick_next_candidate(candidates, self.recent_visuals, self._visuals_lock, attempted_ids=attempted)
-                if not cand:
-                    break
-                attempts += 1
-                url = cand["url"]
-                provider = cand.get("provider", "unknown")
-                cid = cand.get("id", "unknown")
-                try:
-                    ok, reason = download_video_file(
-                        url,
-                        path,
-                        timeout=120,
-                        cancel_check=lambda: self._raise_if_cancelled("fetch_visual"),
+            quality_evals = 0
+            best_path = f"{path}.best"
+            best_meta = None
+            best_score = -1.0
+            try:
+                while attempts < max_download_attempts:
+                    cand = pick_next_candidate(
+                        candidates,
+                        self.recent_visuals,
+                        self._visuals_lock,
+                        attempted_ids=attempted,
+                        used_keys=used_asset_keys,
                     )
-                    if ok:
-                        req["url"] = url
-                        req["provider"] = provider
-                        req["visual_id"] = cid
-                        req["file_path"] = path
-                        return idx, True
-                    print(f"⚠️ [Visual] Rejected {cid} ({reason}). Trying next candidate...")
-                except JobCancelledError:
-                    raise
-                except Exception as dl_err:
-                    print(f"⚠️ [Visual] Download failed for {cid}: {dl_err}")
-                    status = getattr(getattr(dl_err, "response", None), "status_code", None)
-                    if provider == "coverr" and status in (401, 403):
-                        invalidate_cached_provider(redis_client, "coverr", qualified_query)
+                    if not cand:
+                        break
+                    attempts += 1
+                    url = cand["url"]
+                    provider = cand.get("provider", "unknown")
+                    cid = cand.get("id", "unknown")
+                    try:
+                        ok, reason = download_video_file(
+                            url,
+                            path,
+                            timeout=120,
+                            cancel_check=lambda: self._raise_if_cancelled("fetch_visual"),
+                        )
+                        if not ok:
+                            print(f"⚠️ [Visual] Rejected {cid} ({reason}). Trying next candidate...")
+                            continue
+
+                        quality = analyze_clip_quality(path)
+                        if not quality.readable:
+                            print(f"⚠️ [Visual] Rejected unreadable {cid} ({quality.reason}). Trying next candidate...")
+                            continue
+
+                        quality_evals += 1
+                        if not quality.analysis_ok or quality.is_good:
+                            req["url"] = url
+                            req["provider"] = provider
+                            req["visual_id"] = cid
+                            req["file_path"] = path
+                            return idx, True
+
+                        # Keep the strongest valid clip so intentional static footage never fails a render
+                        if quality.score > best_score:
+                            shutil.copy2(path, best_path)
+                            best_score = quality.score
+                            best_meta = (url, provider, cid, quality.reason)
+
+                        if quality_evals >= max_quality_evaluations:
+                            break
+                        print(f"ℹ️ [Visual] Weak clip {cid} ({quality.reason}, score={quality.score}). Checking alternative...")
+                    except JobCancelledError:
+                        raise
+                    except Exception as dl_err:
+                        print(f"⚠️ [Visual] Download failed for {cid}: {dl_err}")
+                        status = getattr(getattr(dl_err, "response", None), "status_code", None)
+                        if provider == "coverr" and status in (401, 403):
+                            invalidate_cached_provider(self._get_cache_client(), "coverr", qualified_query)
+
+                if best_meta and os.path.isfile(best_path):
+                    url, provider, cid, q_reason = best_meta
+                    shutil.move(best_path, path)
+                    print(f"ℹ️ [Visual] Using best available clip {cid} ({q_reason}, score={best_score:.1f}).")
+                    req["url"] = url
+                    req["provider"] = provider
+                    req["visual_id"] = cid
+                    req["file_path"] = path
+                    return idx, True
+            finally:
+                if os.path.exists(best_path):
+                    try:
+                        os.remove(best_path)
+                    except OSError:
+                        pass
 
             req["url"] = None
             req["file_path"] = None
@@ -816,10 +1260,19 @@ class BaseShortsEngine:
             full_bg_path = os.path.join(current_dir, self.style["music"])
 
         tts_wav_ok = os.path.exists(master_tts_wav) and os.path.getsize(master_tts_wav) > 0
+        # Normalize ONLY narration track before BG mixing to preserve intended music balance
+        narration_wav = master_tts_wav
+        if tts_wav_ok:
+            master_tts_norm_wav = f"{prefix}_master_tts_norm.wav"
+            if self._normalize_narration_audio(master_tts_wav, master_tts_norm_wav, tmp_dir, FFMPEG_BIN):
+                narration_wav = master_tts_norm_wav
+
+        self._raise_if_cancelled("post_audio_loudnorm")
+
         if tts_wav_ok and os.path.exists(full_bg_path):
             try:
                 mix_res = subprocess.run([
-                    FFMPEG_BIN, '-y', '-i', os.path.basename(master_tts_wav),
+                    FFMPEG_BIN, '-y', '-i', os.path.basename(narration_wav),
                     '-stream_loop', '-1', '-i', full_bg_path,
                     '-filter_complex', '[1:a]volume=0.08[bg];[0:a][bg]amix=inputs=2:duration=first[a]',
                     '-map', '[a]', os.path.basename(master_mixed_wav)
@@ -827,7 +1280,7 @@ class BaseShortsEngine:
                 if mix_res.returncode != 0:
                     print("⚠️  BG music mixing failed, using TTS-only audio.")
                     print(mix_res.stderr.decode('utf-8', errors='ignore'))
-                    shutil.copy(master_tts_wav, master_mixed_wav)
+                    shutil.copy(narration_wav, master_mixed_wav)
             except subprocess.TimeoutExpired:
                 print(f"⚠️  BG music mixing timed out after {AUDIO_MIX_TIMEOUT_SECONDS}s, using TTS-only audio.")
                 if os.path.exists(master_mixed_wav):
@@ -835,9 +1288,9 @@ class BaseShortsEngine:
                         os.remove(master_mixed_wav)
                     except OSError:
                         pass
-                shutil.copy(master_tts_wav, master_mixed_wav)
+                shutil.copy(narration_wav, master_mixed_wav)
         elif tts_wav_ok:
-            shutil.copy(master_tts_wav, master_mixed_wav)
+            shutil.copy(narration_wav, master_mixed_wav)
         else:
             print("⚠️  master_tts_wav missing or empty — audio concat likely failed.")
 
@@ -971,7 +1424,8 @@ class BaseShortsEngine:
             f.write("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
             f.write(f"Style: Default,Arial Black,46,&H00{color_hex},&H00000000,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,4.5,1,2,30,30,420,1\n")
             if self.watermark:
-                f.write("Style: Watermark,Arial,30,&HB0FFFFFF,&H00000000,&HB0000000,&H00000000,1,0,0,0,100,100,0,0,1,1,1,7,0,0,0,1\n")
+                # Alignment=5 (center anchor) with clean opacity for legible, non-intrusive branding
+                f.write("Style: Watermark,Arial,24,&HB8FFFFFF,&H00000000,&HC0000000,&H00000000,1,0,0,0,100,100,1,0,1,1.2,0.5,5,0,0,0,1\n")
             f.write("\n")
 
             f.write("[Events]\n")
@@ -1021,11 +1475,18 @@ class BaseShortsEngine:
                 segment_durations.append(dur + pause_dur)
 
             if self.watermark:
-                col_w, row_h = 230, 185
-                for row_i, y in enumerate(range(60, 1280, row_h)):
-                    x_offset = (row_i % 2) * (col_w // 2)
-                    for x in range(-30 + x_offset, 750, col_w):
-                        f.write(f"Dialogue: 0,0:00:00.00,1:00:00.00,Watermark,,0,0,0,,{{\\pos({x},{y})}}FREE TRIAL\n")
+                # Dedicated safe coordinates on 720x1280 (Alignment=5 center anchor):
+                # - Horizontal bounds keep full text well inside [40, 680] (no left/right clipping)
+                # - Vertical positions strictly exclude subtitle safe zone y=[680, 960]
+                #   (Default subtitles use Alignment=2, MarginV=420 -> bottom edge y=860)
+                watermark_positions = (
+                    (190, 120), (530, 120),   # upper band
+                    (360, 320),               # upper-mid center
+                    (190, 530), (530, 530),   # above subtitle exclusion zone
+                    (360, 1045),              # below subtitle exclusion zone, above bottom edge
+                )
+                for x, y in watermark_positions:
+                    f.write(f"Dialogue: 0,0:00:00.00,1:00:00.00,Watermark,,0,0,0,,{{\\pos({x},{y})}}FREE TRIAL\n")
 
         # 11. Compile Final Video (Concatenate videos + Overlay mixed audio + Burn ASS Subtitles)
         print("🎬 Rendering Final Video via FFMPEG (LightSpeed)...")
@@ -1043,7 +1504,8 @@ class BaseShortsEngine:
                 '-i', os.path.basename(concat_video_txt),
                 '-i', os.path.basename(master_mixed_wav),
                 '-vf', vf_filter,
-                '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-crf', '28', '-c:a', 'aac', '-shortest',
+                '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-crf', '28',
+                '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-shortest',
                 abs_output_path
             ], cwd=tmp_dir, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=FINAL_RENDER_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
@@ -1113,7 +1575,7 @@ class BaseShortsEngine:
         self._raise_if_cancelled("pre_insert")
 
         # 1. ATOMIC INSERT BEFORE VIDEO ASSEMBLY — guarantees uniqueness via DB constraint
-        try:
+        if self._video_recorder is not None:
             video_row = {
                 "niche": self.niche,
                 "topic": topic,
@@ -1122,27 +1584,44 @@ class BaseShortsEngine:
                 "description": description,
                 "content_hash": content_hash,
                 "normalized_topic": topic.lower().strip(),
+                "user_id": user_id,
+                "job_id": job_id,
             }
-            if user_id:
-                video_row["user_id"] = user_id
-            if job_id:
-                video_row["job_id"] = job_id
-            supabase.table("videos").insert(video_row).execute()
-        except Exception as e:
-            err_str = str(e)
-            if "duplicate key value" in err_str or "already exists" in err_str or "23505" in err_str:
-                print(f"⚠️ Duplicate script database violation found for: {topic}. Triggering regeneration.")
+            rec_status = self._video_recorder(video_row)
+            if rec_status == "duplicate":
+                print(f"⚠️ Duplicate script detected for: {topic}. Triggering regeneration.")
                 return "duplicate"
-            if "job_id" in err_str and "column" in err_str:
-                video_row.pop("job_id", None)
-                try:
-                    supabase.table("videos").insert(video_row).execute()
-                except Exception as retry_err:
-                    print(f"⚠️ Failed to insert video row without job_id: {retry_err}")
+        elif supabase is not None:
+            try:
+                video_row = {
+                    "niche": self.niche,
+                    "topic": topic,
+                    "script": full_script,
+                    "title": title,
+                    "description": description,
+                    "content_hash": content_hash,
+                    "normalized_topic": topic.lower().strip(),
+                }
+                if user_id:
+                    video_row["user_id"] = user_id
+                if job_id:
+                    video_row["job_id"] = job_id
+                supabase.table("videos").insert(video_row).execute()
+            except Exception as e:
+                err_str = str(e)
+                if "duplicate key value" in err_str or "already exists" in err_str or "23505" in err_str:
+                    print(f"⚠️ Duplicate script database violation found for: {topic}. Triggering regeneration.")
+                    return "duplicate"
+                if "job_id" in err_str and "column" in err_str:
+                    video_row.pop("job_id", None)
+                    try:
+                        supabase.table("videos").insert(video_row).execute()
+                    except Exception as retry_err:
+                        print(f"⚠️ Failed to insert video row without job_id: {retry_err}")
+                    else:
+                        _log_event("video_insert_fallback", job_id=job_id, reason="missing_job_id_column")
                 else:
-                    _log_event("video_insert_fallback", job_id=job_id, reason="missing_job_id_column")
-            else:
-                print(f"⚠️ Non-duplicate database warning: {e}")
+                    print(f"⚠️ Non-duplicate database warning: {e}")
 
         self._raise_if_cancelled("post_insert", content_hash=content_hash)
 
@@ -1152,24 +1631,14 @@ class BaseShortsEngine:
 
         # Notify progress: Assets assembly
         if job_id:
-            try:
-                pipe = redis_client.pipeline()
-                pipe.hset(f"job:{job_id}", "progress", 50)
-                pipe.hincrby(f"job:{job_id}", "version", 1)
-                pipe.execute()
-            except Exception: pass
+            self._report_progress(50, "Assembling audio, subtitles, and visual clips")
 
         self._raise_if_cancelled("pre_assemble", content_hash=content_hash)
         success, durations = self.assemble_video(data["segments"], video_p, idx, v_tmp)
         if success:
             self._raise_if_cancelled("post_assemble", content_hash=content_hash)
             if job_id:
-                try:
-                    pipe = redis_client.pipeline()
-                    pipe.hset(f"job:{job_id}", "progress", 90)
-                    pipe.hincrby(f"job:{job_id}", "version", 1)
-                    pipe.execute()
-                except Exception: pass
+                self._report_progress(90, "Finalizing video output")
             if self.extra_languages: self.add_extra_audio_tracks(vdir, data["segments"], self.extra_languages, v_tmp, durations)
 
             # Save metadata file
@@ -1178,19 +1647,23 @@ class BaseShortsEngine:
                 f.write(f"Description:\n{description}\n")
             return "success"
         else:
-            # If rendering fails, we should delete the reserved record in Supabase so it can be generated next time
-            try:
-                supabase.table("videos").delete().eq("content_hash", content_hash).execute()
-            except Exception as clean_err:
-                print(f"⚠️ Failed to clean up reserved duplicate record: {clean_err}")
+            if self._video_unreserver is not None:
+                try:
+                    self._video_unreserver(content_hash)
+                except Exception as clean_err:
+                    print(f"⚠️ Failed to clean up reserved duplicate record: {clean_err}")
+            elif supabase is not None:
+                try:
+                    supabase.table("videos").delete().eq("content_hash", content_hash).execute()
+                except Exception as clean_err:
+                    print(f"⚠️ Failed to clean up reserved duplicate record: {clean_err}")
         return "failed"
 
     def run_single_video(self, topic, job_id=None, user_id=None):
         if job_id:
             self.job_id = job_id
         if job_id:
-            try: redis_client.hset(f"job:{job_id}", "progress", 5)
-            except Exception: pass
+            self._report_progress(5, "Starting script generation")
 
         self._raise_if_cancelled("start")
 
@@ -1200,9 +1673,13 @@ class BaseShortsEngine:
             "healthy_foods": "health"
         }
         niche_prefix = niche_map.get(self.niche, self.niche)
+        from backend.storage import ensure_contained_path, validate_safe_segment
+
+        safe_niche_prefix = validate_safe_segment(niche_prefix)
+        safe_job_id = validate_safe_segment(str(job_id))
         timestamp = datetime.now().strftime("%d-%m_%H-%M-%S")
-        niche_dir = os.path.abspath(os.path.join(self.output_base, f"{niche_prefix}_{timestamp}"))
-        tmp_dir = os.path.abspath(os.path.join(self.output_base, f"tmp_{job_id}"))
+        niche_dir = str(ensure_contained_path(self.output_base, f"{safe_niche_prefix}_{timestamp}"))
+        tmp_dir = str(ensure_contained_path(self.output_base, f"tmp_{safe_job_id}"))
         os.makedirs(niche_dir, exist_ok=True); os.makedirs(tmp_dir, exist_ok=True)
 
         t_start_script = time.time()
@@ -1218,8 +1695,7 @@ class BaseShortsEngine:
             raise Exception("Failed to generate script package")
 
         if job_id:
-            try: redis_client.hset(f"job:{job_id}", "progress", 25)
-            except Exception: pass
+            self._report_progress(25, "Script generated")
 
         data = all_data[0]
         actual_topic = data.get("topic", topic)
@@ -1246,19 +1722,29 @@ class BaseShortsEngine:
         if success:
             url = niche_dir
             t_upload = 0.0
-            if job_id:
+            if job_id and self._skip_legacy_upload:
+                mp4_files = sorted(glob.glob(os.path.join(niche_dir, "*.mp4")))
+                if not mp4_files:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    raise Exception(f"No MP4 output found in {niche_dir}.")
+                url = mp4_files[0]
+            elif job_id:
                 t_start_upload = time.time()
                 mp4_files = sorted(glob.glob(os.path.join(niche_dir, "*.mp4")))
                 if not mp4_files:
                     err_msg = f"No MP4 output found in {niche_dir}."
                     print(f"❌ [Storage] {err_msg}")
                     _log_event("storage_mp4_missing", job_id=job_id, error=err_msg)
-                    try:
-                        supabase.table("jobs").update({"status": "failed", "error": err_msg, "progress": 0}).eq("id", job_id).eq("status", "processing").execute()
-                        if not self._is_cancelled():
+                    if supabase is not None:
+                        try:
+                            supabase.table("jobs").update({"status": "failed", "error": err_msg, "progress": 0}).eq("id", job_id).eq("status", "processing").execute()
+                        except Exception as update_err:
+                            print(f"⚠️ [Storage] Failed to persist MP4 missing error: {update_err}")
+                    if redis_client is not None and not self._is_cancelled():
+                        try:
                             redis_client.hset(f"job:{job_id}", mapping={"status": "error", "error": err_msg})
-                    except Exception as update_err:
-                        print(f"⚠️ [Storage] Failed to persist MP4 missing error: {update_err}")
+                        except Exception:
+                            pass
                     raise Exception(err_msg)
 
                 if len(mp4_files) > 1:
@@ -1273,16 +1759,20 @@ class BaseShortsEngine:
                 except Exception as storage_err:
                     print(f"⚠️ [Storage] MP4 upload failed: {storage_err}")
                     _log_event("storage_upload_failed", job_id=job_id, error=str(storage_err))
-                    try:
-                        supabase.table("jobs").update({"status": "failed", "error": "Failed to upload MP4 to cloud storage. Check backend credentials.", "progress": 0}).eq("id", job_id).eq("status", "processing").execute()
-                        if not self._is_cancelled():
+                    if supabase is not None:
+                        try:
+                            supabase.table("jobs").update({"status": "failed", "error": "Failed to upload MP4 to cloud storage. Check backend credentials.", "progress": 0}).eq("id", job_id).eq("status", "processing").execute()
+                        except Exception as update_err:
+                            print(f"⚠️ [Storage] Failed to persist MP4 upload error: {update_err}")
+                    if redis_client is not None and not self._is_cancelled():
+                        try:
                             redis_client.hset(f"job:{job_id}", mapping={"status": "error", "error": "Failed to upload MP4 to cloud storage."})
-                    except Exception as update_err:
-                        print(f"⚠️ [Storage] Failed to persist MP4 upload error: {update_err}")
+                        except Exception:
+                            pass
                     return
                 t_upload = time.time() - t_start_upload
                 self._raise_if_cancelled("post_upload")
-                if not self._mark_job_done_if_processing(job_id, s3_key):
+                if supabase is not None and not self._mark_job_done_if_processing(job_id, s3_key):
                     raise JobCancelledError("Job stopped because it is no longer in processing state")
             print("\n" + "="*50)
             print("⏱️  PIPELINE PERFORMANCE METRICS")
@@ -1296,7 +1786,7 @@ class BaseShortsEngine:
         else:
             url = None
             print("❌ Failed to generate video.")
-            if job_id:
+            if job_id and not self._skip_legacy_upload and supabase is not None:
                 supabase.table("jobs").update(
                     {"status": "failed", "progress": 0}
                 ).eq("id", job_id).eq("status", "processing").execute()

@@ -1,10 +1,13 @@
 import random
 from engines.base import BaseShortsEngine
+from backend.storage import custom_niche_to_slug, validate_custom_niche_name
 
 class CustomEngine(BaseShortsEngine):
     def __init__(self, custom_niche_name, **kwargs):
-        super().__init__(custom_niche_name.lower().replace(" ", "_"), **kwargs)
-        self.custom_niche_name = custom_niche_name
+        validated_name = validate_custom_niche_name(custom_niche_name)
+        safe_slug = custom_niche_to_slug(validated_name)
+        super().__init__(safe_slug, **kwargs)
+        self.custom_niche_name = validated_name
         self.strategy.update({
             "objective": "General engagement, 20-40s PAYOFF", 
             "pacing": {"pause": 0.3, "v_freq": 3.5, "line_dur": (1.5, 2.2)}

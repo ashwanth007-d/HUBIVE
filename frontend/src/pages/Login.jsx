@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Helmet } from 'react-helmet-async'
-import { Mail, Lock, AlertCircle, Loader } from 'lucide-react'
+import { Mail, Lock, KeyRound, AlertCircle, Loader } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import Logo from '../components/Logo'
 
@@ -10,11 +10,13 @@ export default function Login() {
   const [tab, setTab] = useState('login')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [inviteCode, setInviteCode] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [successMsg, setSuccessMsg] = useState('')
 
-  const { signIn, signUp, signInWithGoogle } = useAuth()
+  const { signIn, signUp, signInWithGoogle, providers } = useAuth()
+  const inviteOnly = (providers?.registration_mode || 'invite_only') !== 'open'
   const navigate = useNavigate()
 
   const handleSubmit = async (e) => {
@@ -29,30 +31,36 @@ export default function Login() {
       if (error) {
         setError(error.message)
       } else {
-        const adminEmails = (import.meta.env.VITE_ADMIN_EMAILS || import.meta.env.VITE_ADMIN_EMAIL || '')
-          .split(',').map(e => e.trim().toLowerCase()).filter(Boolean)
-        if (adminEmails.includes((data?.user?.email || '').toLowerCase())) {
-          navigate('/admin')
-        } else {
-          navigate('/dashboard')
-        }
+        navigate(data?.user?.is_admin ? '/admin' : '/dashboard')
       }
     } else {
-      const { data, error } = await signUp(email, password)
+      if (inviteOnly && !inviteCode.trim()) {
+        setError('Registration is currently invite-only. Please enter a valid invitation code.')
+        setLoading(false)
+        return
+      }
+      const { data, error } = await signUp(email, password, undefined, inviteOnly ? inviteCode.trim() : undefined)
       if (error) {
         setError(error.message || 'Registration failed.')
       } else if (data?.session) {
-        const adminEmails = (import.meta.env.VITE_ADMIN_EMAILS || import.meta.env.VITE_ADMIN_EMAIL || '')
-          .split(',').map(e => e.trim().toLowerCase()).filter(Boolean)
-        const isAdminUser = adminEmails.includes((data?.user?.email || '').toLowerCase()) || !!(data?.user?.app_metadata?.is_admin)
-        navigate(isAdminUser ? '/admin' : '/dashboard')
+        navigate(data?.user?.is_admin ? '/admin' : '/dashboard')
       } else {
         setSuccessMsg('Account created! Please check your email to confirm your account before signing in.')
         setTab('login')
         setPassword('')
+        setInviteCode('')
       }
     }
     setLoading(false)
+  }
+
+  const handleGoogleSignIn = async () => {
+    setError('')
+    setSuccessMsg('')
+    const res = await signInWithGoogle()
+    if (res?.error?.message) {
+      setError(res.error.message)
+    }
   }
 
   return (
@@ -148,6 +156,11 @@ export default function Login() {
             </AnimatePresence>
 
             <form onSubmit={handleSubmit} className="space-y-4">
+              {tab === 'register' && inviteOnly && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-200 text-xs">
+                  Registration is currently <strong>invite-only</strong>. Enter a valid single-use invitation code to create an account.
+                </div>
+              )}
               <div className="space-y-2">
                 <label className="text-[10px] font-semibold uppercase tracking-[0.2em] text-gray-500">Email</label>
                 <div className="relative">
@@ -182,6 +195,26 @@ export default function Login() {
                   />
                 </div>
               </div>
+              {tab === 'register' && inviteOnly && (
+                <div className="space-y-2">
+                  <label className="text-[10px] font-semibold uppercase tracking-[0.2em] text-gray-500">Invitation Code</label>
+                  <div className="relative">
+                    <span className="absolute left-3 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg bg-white/5 border border-white/10 flex items-center justify-center">
+                      <KeyRound className="w-3.5 h-3.5 text-gray-400" />
+                    </span>
+                    <input
+                      type="text"
+                      value={inviteCode}
+                      onChange={(e) => setInviteCode(e.target.value)}
+                      required
+                      autoComplete="off"
+                      placeholder="Enter your invitation code"
+                      className="w-full pl-13 pr-4 py-3 rounded-xl bg-white/5 border border-white/10 text-white placeholder-gray-600 text-sm focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-colors"
+                      style={{ paddingLeft: '3.25rem' }}
+                    />
+                  </div>
+                </div>
+              )}
               <button
                 type="submit"
                 disabled={loading}
@@ -200,7 +233,7 @@ export default function Login() {
 
             <button
               type="button"
-              onClick={() => signInWithGoogle()}
+              onClick={handleGoogleSignIn}
               className="w-full py-3.5 rounded-xl font-semibold text-[11px] uppercase tracking-[0.2em] bg-white/5 border border-white/10 text-white hover:bg-white/10 active:scale-[0.98] transition-all flex items-center justify-center gap-2.5 btn-animated-border"
             >
               <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" aria-hidden="true">
